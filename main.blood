@@ -1,0 +1,123 @@
+namespace halide
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        run_args(std.os.args())
+    }
+}
+
+fn write_stdout(text: str) -> () needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { e => fail io_error(e, "writing standard output") }
+}
+
+fn report_error(e: Error) -> u8 needs { std.sys.Stdio } {
+    let is_usage = e.is_usage()
+    let line = "halide: "
+    line.push(e.message())
+    std.sys.Stdio.eprintln(line)
+    if is_usage { 2 } else { 1 }
+}
+
+fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() == 0 { return }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(e, "creating output directory") }
+}
+
+fn run_args(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let command = try { parse_command(args.view_of())? } catch { e => return report_error(e) }
+    let code = try { dispatch(move command)? } catch { e => return report_error(e) }
+    code
+}
+
+fn dispatch(move command: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    match command {
+        Command.Help => {
+            write_stdout(help_text())?
+            0
+        },
+        Command.Version => {
+            write_stdout("halide ${VERSION}\n")?
+            0
+        },
+        Command.Fit { input, output, plan } => {
+            cmd_fit(input, output, plan)?
+            0
+        },
+        Command.Convert { input, output, plan } => {
+            cmd_fit(input, output, plan)?
+            0
+        },
+        Command.Batch { input_dir, output_dir, plan } => cmd_batch(input_dir, output_dir, plan)?,
+        Command.Info { input, json } => {
+            cmd_info(input, json)?
+            0
+        },
+        Command.Card { spec, output } => {
+            cmd_card(spec, output)?
+            0
+        },
+    }
+}
+
+fn cmd_fit(input: str, output: str, plan: FitPlan) -> () needs { std.sys.Fs } fails { Error } {
+    let bytes = try { std.sys.Fs.read(input)? } catch { e => fail io_error(e, "reading input") }
+    let processed = process_image(bytes, plan)?
+    ensure_parent_dir(output)?
+    try { std.sys.Fs.write(output, processed.bytes)? } catch { e => fail io_error(e, "writing output") }
+    ()
+}
+
+fn cmd_info(input: str, json: bool) -> () needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let bytes = try { std.sys.Fs.read(input)? } catch { e => fail io_error(e, "reading input") }
+    let info = image_info(bytes)?
+    let text = if json {
+        let s = std.json.encode(info)
+        s.push("\n")
+        s
+    } else {
+        format_info_human(info)
+    }
+    write_stdout(text)?
+}
+
+fn read_spec_text(spec_file: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(spec_file)? } catch {
+        std.sys.IoError { path, kind } => {
+            let message = "reading card spec ("
+            message.push(path)
+            message.push("): ")
+            message.push("${kind}")
+            fail Error.Io { message }
+        },
+        std.Malformed { .. } => fail malformed_text("reading card spec"),
+    }
+}
+
+fn cmd_card(spec_path: str, output: str) -> () needs { std.sys.Fs } fails { Error } {
+    let text = read_spec_text(spec_path)?
+    let base_dir = std.path.parent(spec_path) ?? "."
+    let base = if base_dir.len() == 0 { "." } else { base_dir }
+    let png = render_card(text, base)?
+    ensure_parent_dir(output)?
+    try { std.sys.Fs.write(output, png)? } catch { e => fail io_error(e, "writing output") }
+}
+
+fn cmd_batch(input_dir: str, output_dir: str, plan: FitPlan) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let report = run_batch(input_dir, output_dir, plan)?
+    for line in report.failures {
+        std.sys.Stdio.eprintln("halide: ${line}")
+    }
+    let summary = report.summary
+    let out = "processed "
+    out.push_u64(summary.processed)
+    out.push(", failed ")
+    out.push_u64(summary.failed)
+    out.push(" (")
+    out.push_u64(summary.input_bytes)
+    out.push(" -> ")
+    out.push_u64(summary.output_bytes)
+    out.push(" bytes)\n")
+    write_stdout(out)?
+    if summary.failed > 0 { 1 } else { 0 }
+}

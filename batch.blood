@@ -1,0 +1,164 @@
+namespace halide
+
+@derive(Copy, Eq, Show)
+pub struct BatchSummary {
+    pub processed: u64,
+    pub failed: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+}
+
+pub struct BatchReport {
+    pub summary: BatchSummary,
+    pub failures: Vec<str>,
+}
+
+struct ImageJob {
+    input: str,
+    output: str,
+    plan: FitPlan,
+}
+
+struct JobOutcome {
+    ok: bool,
+    input: str,
+    message: str,
+    input_bytes: u64,
+    output_bytes: u64,
+}
+
+fn is_image_path(path: str) -> bool {
+    let ext = try { std.path.extension(path)? } catch { std.NotFound {} => return false }
+    let lower = ascii_lower(ext)
+    match lower {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "ppm" => true,
+        _ => false,
+    }
+}
+
+/// Collect image files under `root` as paths relative to `root`, skipping
+/// hidden files and directories, directories themselves, and symlinks.
+pub fn collect_image_paths(root: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { Error } {
+    let stack: Vec<str> = []
+    stack.push("")
+    while !stack.is_empty() {
+        let rel = stack.pop() ?? ""
+        let dir = std.path.join(root, rel)
+        let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, "reading directory") }
+        for entry in entries {
+            if entry.hidden { continue }
+            let name = entry.name
+            if name.len() == 0 || name.byte(0) == 46 { continue }
+            let child = std.path.join(rel, name)
+            match entry.kind {
+                .Dir => stack.push(move child),
+                .File => if is_image_path(name) { out.push(move child) },
+                .Symlink | .Other => (),
+            }
+        }
+    }
+}
+
+fn replace_extension(rel: str, ext: str) -> str {
+    let old = std.path.extension(rel) ?? ""
+    if old.len() == 0 {
+        let out = rel.clone()
+        out.push(".")
+        out.push(ext)
+        return out
+    }
+    let cut = rel.len() - old.len() - 1
+    let out = rel[0..cut].clone()
+    out.push(".")
+    out.push(ext)
+    out
+}
+
+fn resolved_format(rel: str, requested: Option<SaveFormat>) -> SaveFormat {
+    match requested {
+        .Some(f) => f,
+        .None => SaveFormat.from_extension(rel) ?? .Png,
+    }
+}
+
+fn fail_outcome(input: str, message: str, in_bytes: u64) -> JobOutcome {
+    JobOutcome {
+        ok: false,
+        input: input.clone(),
+        message: message.clone(),
+        input_bytes: in_bytes,
+        output_bytes: 0,
+    }
+}
+
+fn run_job(job: ImageJob) -> JobOutcome needs { std.sys.Fs } {
+    let input_bytes = try { std.sys.Fs.read(job.input)? } catch { e => return fail_outcome(job.input, Error.message(io_error(e, "reading")), 0) }
+    let in_len = input_bytes.len()
+    let processed = try { process_image(input_bytes, job.plan)? } catch { e => return fail_outcome(job.input, Error.message(e), in_len) }
+    let out_len = processed.bytes.len()
+    try { std.sys.Fs.write(job.output, processed.bytes)? } catch { e => return fail_outcome(job.input, Error.message(io_error(e, "writing")), in_len) }
+    JobOutcome {
+        ok: true,
+        input: job.input.clone(),
+        message: "",
+        input_bytes: in_len,
+        output_bytes: out_len,
+    }
+}
+
+pub fn run_batch(input_dir: str, output_dir: str, plan: FitPlan) -> BatchReport needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    try { std.sys.Fs.make_dir_all(output_dir)? } catch { e => fail io_error(e, "creating output directory") }
+    let rels: Vec<str> = []
+    collect_image_paths(input_dir, mut rels)?
+    let jobs: Vec<ImageJob> = []
+    for rel in rels {
+        let format = resolved_format(rel, plan.format)
+        let rel_out = replace_extension(rel, format.extension())
+        let out_path = std.path.join(output_dir, rel_out)
+        let parent = std.path.parent(out_path) ?? ""
+        if parent.len() > 0 {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(e, "creating output directory") }
+        }
+        let job_plan = FitPlan {
+            size: plan.size,
+            max_edge: plan.max_edge,
+            mode: plan.mode,
+            background: plan.background,
+            format: .Some(format),
+            quality: plan.quality,
+            max_bytes: plan.max_bytes,
+            auto_orient: plan.auto_orient,
+        }
+        let input_path = std.path.join(input_dir, rel)
+        jobs.push(ImageJob { input: input_path, output: out_path, plan: job_plan })
+    }
+    if jobs.is_empty() {
+        return BatchReport {
+            summary: BatchSummary { processed: 0, failed: 0, input_bytes: 0, output_bytes: 0 },
+            failures: [],
+        }
+    }
+    let outcomes = std.tasks.par_map(jobs, { job => run_job(job) })
+    let processed: u64 = 0
+    let failed: u64 = 0
+    let in_total: u64 = 0
+    let out_total: u64 = 0
+    let failures: Vec<str> = []
+    for outcome in outcomes {
+        if outcome.ok {
+            processed += 1
+            in_total += outcome.input_bytes
+            out_total += outcome.output_bytes
+        } else {
+            failed += 1
+            let line = outcome.input.clone()
+            line.push(": ")
+            line.push(outcome.message)
+            failures.push(move line)
+        }
+    }
+    BatchReport {
+        summary: BatchSummary { processed, failed, input_bytes: in_total, output_bytes: out_total },
+        failures,
+    }
+}

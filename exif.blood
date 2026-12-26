@@ -1,0 +1,196 @@
+namespace halide
+
+/// EXIF orientation (1..=8) read from JPEG APP1, PNG eXIf or WebP EXIF.
+/// Returns 1 when the image carries no orientation tag or is malformed.
+pub fn exif_orientation(bytes: [u8]) -> u8 {
+    let n = bytes.len()
+    if n >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return jpeg_orientation(bytes)
+    }
+    if n >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A {
+        return png_orientation(bytes)
+    }
+    if n >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+        && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+        return webp_orientation(bytes)
+    }
+    1
+}
+
+pub fn orientation_swaps(orient: u8) -> bool {
+    orient >= 5 && orient <= 8
+}
+
+pub fn oriented_dimensions(w: u32, h: u32, orient: u8) -> (u32, u32) {
+    if orientation_swaps(orient) { (h, w) } else { (w, h) }
+}
+
+priv fn be16(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+priv fn be32(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16)
+        | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+}
+
+priv fn le32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+priv fn has_exif_prefix(bytes: [u8], at: u64, end: u64) -> bool {
+    end - at >= 6 && bytes[at] == 0x45 && bytes[at + 1] == 0x78 && bytes[at + 2] == 0x69
+        && bytes[at + 3] == 0x66 && bytes[at + 4] == 0 && bytes[at + 5] == 0
+}
+
+priv fn jpeg_orientation(bytes: [u8]) -> u8 {
+    let n = bytes.len()
+    let pos: u64 = 2
+    while pos + 2 <= n {
+        if bytes[pos] != 0xFF { break }
+        let marker_pos = pos + 1
+        while marker_pos < n && bytes[marker_pos] == 0xFF { marker_pos += 1 }
+        if marker_pos >= n { break }
+        let marker = bytes[marker_pos]
+        pos = marker_pos + 1
+        if marker == 0xD9 || marker == 0xDA { break }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { continue }
+        if pos + 2 > n { break }
+        let seg_len = be16(bytes, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > n { break }
+        if marker == 0xE1 && has_exif_prefix(bytes, pos + 2, pos + seg_len) {
+            let result = tiff_orientation(bytes, pos + 8, pos + seg_len)
+            if result != 0 { return result }
+        }
+        pos += seg_len
+    }
+    1
+}
+
+priv fn png_orientation(bytes: [u8]) -> u8 {
+    let n = bytes.len()
+    let pos: u64 = 8
+    let chunks: u64 = 0
+    while pos + 12 <= n && chunks < 4096 {
+        let len = be32(bytes, pos)
+        if len > n - pos - 12 { break }
+        let kind = pos + 4
+        let data = pos + 8
+        if bytes[kind] == 0x65 && bytes[kind + 1] == 0x58 && bytes[kind + 2] == 0x49 && bytes[kind + 3] == 0x66 {
+            let result = tiff_orientation(bytes, data, data + len)
+            return if result == 0 { 1 } else { result }
+        }
+        if bytes[kind] == 0x49 && bytes[kind + 1] == 0x45 && bytes[kind + 2] == 0x4E && bytes[kind + 3] == 0x44 { break }
+        pos += 12 + len
+        chunks += 1
+    }
+    1
+}
+
+priv fn webp_orientation(bytes: [u8]) -> u8 {
+    let n = bytes.len()
+    let pos: u64 = 12
+    let chunks: u64 = 0
+    while pos + 8 <= n && chunks < 4096 {
+        let len = le32(bytes, pos + 4)
+        let data = pos + 8
+        if len > n - data { break }
+        if bytes[pos] == 0x45 && bytes[pos + 1] == 0x58 && bytes[pos + 2] == 0x49 && bytes[pos + 3] == 0x46 {
+            let start = if has_exif_prefix(bytes, data, data + len) { data + 6 } else { data }
+            let result = tiff_orientation(bytes, start, data + len)
+            return if result == 0 { 1 } else { result }
+        }
+        pos = data + len + (len & 1)
+        chunks += 1
+    }
+    1
+}
+
+/// Read tag 0x0112 from IFD0 of a TIFF blob starting at `base`.
+/// Returns 0 when the tag or structure is absent or invalid.
+priv fn tiff_orientation(bytes: [u8], base: u64, end: u64) -> u8 {
+    if end < base || end - base < 8 { return 0 }
+    let little: bool = if bytes[base] == 0x49 && bytes[base + 1] == 0x49 { true }
+        else if bytes[base] == 0x4D && bytes[base + 1] == 0x4D { false }
+        else { return 0 }
+    let magic = tiff_u16(bytes, base + 2, end, little)
+    if magic != 42 { return 0 }
+    let offset = tiff_u32(bytes, base + 4, end, little)
+    if offset == 0 || offset > end - base - 8 { return 0 }
+    let ifd = base + offset
+    if ifd + 2 > end { return 0 }
+    let declared = tiff_u16(bytes, ifd, end, little).to_u64()
+    let room = (end - ifd - 2) / 12
+    let count = if declared < room { declared } else { room }
+    let entry_base = ifd + 2
+    for i in 0..count {
+        let entry = entry_base + i * 12
+        let tag = tiff_u16(bytes, entry, end, little)
+        if tag == 0x0112 {
+            let kind = tiff_u16(bytes, entry + 2, end, little)
+            let n = tiff_u32(bytes, entry + 4, end, little)
+            if kind != 3 || n < 1 { return 0 }
+            let value = tiff_u16(bytes, entry + 8, end, little)
+            if value >= 1 && value <= 8 { return value.to_u8() }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn tiff_u16(bytes: [u8], at: u64, end: u64, little: bool) -> u16 {
+    if at + 2 > end { return 0 }
+    if little {
+        bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+    } else {
+        (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+    }
+}
+
+priv fn tiff_u32(bytes: [u8], at: u64, end: u64, little: bool) -> u64 {
+    if at + 4 > end { return 0 }
+    if little {
+        bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+            | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+    } else {
+        (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16)
+            | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+    }
+}
+
+/// Apply EXIF orientation to decoded RGBA8 pixels. Orientation 1 returns the
+/// image unchanged; every other orientation allocates a new raster.
+pub fn apply_orientation(move source: image.Image, orient: u8) -> image.Image {
+    if orient <= 1 || orient > 8 { return source }
+    let sw = source.w
+    let sh = source.h
+    let swaps = orientation_swaps(orient)
+    let dw = if swaps { sh } else { sw }
+    let dh = if swaps { sw } else { sh }
+    let out = Vec.filled(dw.to_u64() * dh.to_u64() * 4, 0u8)
+    for y in 0..sh {
+        for x in 0..sw {
+            let dest: (u32, u32) = match orient {
+                2 => (sw - 1 - x, y),
+                3 => (sw - 1 - x, sh - 1 - y),
+                4 => (x, sh - 1 - y),
+                5 => (y, x),
+                6 => (sh - 1 - y, x),
+                7 => (sh - 1 - y, sw - 1 - x),
+                8 => (y, sw - 1 - x),
+                _ => (x, y),
+            }
+            let dx = dest.0
+            let dy = dest.1
+            let si = (y.to_u64() * sw.to_u64() + x.to_u64()) * 4
+            let di = (dy.to_u64() * dw.to_u64() + dx.to_u64()) * 4
+            out[di] = source.pixels[si]
+            out[di + 1] = source.pixels[si + 1]
+            out[di + 2] = source.pixels[si + 2]
+            out[di + 3] = source.pixels[si + 3]
+        }
+    }
+    image.Image { w: dw, h: dh, pixels: move out }
+}

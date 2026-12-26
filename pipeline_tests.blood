@@ -1,0 +1,228 @@
+namespace halide
+
+fn solid_png(w: u32, h: u32, c: Rgba) -> Vec<u8> fails { Error } {
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    let total = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let at = i * 4
+        pixels[at] = c.r
+        pixels[at + 1] = c.g
+        pixels[at + 2] = c.b
+        pixels[at + 3] = c.a
+        i += 1
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    try { image.png_encode(img)? } catch { e => fail image_error(e, "test encode") }
+}
+
+fn decode_ok(bytes: [u8]) -> image.Image fails { Error } {
+    try { image.decode(bytes, image.Caps.default())? } catch { e => fail image_error(e, "test decode") }
+}
+
+fn pixel_at(img: view image.Image, x: u32, y: u32) -> Rgba {
+    let i = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b, a: 255 } }
+
+test "colors parse and blend" {
+    assert (parse_color("white") ?? Rgba.black()) == Rgba.white()
+    assert (parse_color("transparent") ?? Rgba.white()) == Rgba.transparent()
+    assert (parse_color("#abc") ?? Rgba.black()) == rgb(170, 187, 204)
+    assert (parse_color("#16a34a") ?? Rgba.black()) == rgb(22, 163, 74)
+    assert (parse_color("#11223344") ?? Rgba.black()) == Rgba { r: 17, g: 34, b: 51, a: 68 }
+    assert parse_color("nope") is .None
+    assert parse_color("#gg0000") is .None
+    assert rgb(51, 102, 153).hex() == "#336699"
+    let half = Rgba { r: 255, g: 0, b: 0, a: 128 }
+    let mixed = blend_over(half, Rgba.white())
+    assert mixed.r == 255
+    assert mixed.g >= 127 && mixed.g <= 128
+    assert mixed.a == 255
+}
+
+test "fit downscales within box and never upscales" {
+    let png = solid_png(400, 200, rgb(255, 0, 0))?
+    let plan = FitPlan {
+        size: .Some(Size { w: 100, h: 100 }),
+        max_edge: .None,
+        mode: .Contain,
+        background: Rgba.white(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let out = process_image(png, plan)?
+    assert out.width == 100
+    assert out.height == 50
+    let img = decode_ok(out.bytes)?
+    assert img.w == 100 && img.h == 50
+    assert pixel_at(img, 10, 10) == rgb(255, 0, 0)
+
+    let small = solid_png(50, 50, rgb(0, 255, 0))?
+    let out2 = process_image(small, plan)?
+    assert out2.width == 50 && out2.height == 50
+}
+
+test "fit max limits longest edge" {
+    let png = solid_png(300, 100, rgb(10, 20, 30))?
+    let plan = FitPlan {
+        size: .None,
+        max_edge: .Some(150u32),
+        mode: .Contain,
+        background: Rgba.white(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let out = process_image(png, plan)?
+    assert out.width == 150 && out.height == 50
+}
+
+test "pad centers on exact canvas" {
+    let png = solid_png(200, 100, rgb(200, 0, 0))?
+    let plan = FitPlan {
+        size: .Some(Size { w: 100, h: 100 }),
+        max_edge: .None,
+        mode: .Pad,
+        background: Rgba.white(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let out = process_image(png, plan)?
+    assert out.width == 100 && out.height == 100
+    let img = decode_ok(out.bytes)?
+    assert pixel_at(img, 0, 0) == Rgba.white()
+    assert pixel_at(img, 50, 50) == rgb(200, 0, 0)
+    assert pixel_at(img, 50, 10) == Rgba.white()
+}
+
+test "pad transparent keeps alpha" {
+    let png = solid_png(200, 100, rgb(200, 0, 0))?
+    let plan = FitPlan {
+        size: .Some(Size { w: 100, h: 100 }),
+        max_edge: .None,
+        mode: .Pad,
+        background: Rgba.transparent(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let out = process_image(png, plan)?
+    let img = decode_ok(out.bytes)?
+    assert pixel_at(img, 0, 0).a == 0
+    assert pixel_at(img, 50, 50) == rgb(200, 0, 0)
+}
+
+test "crop covers center" {
+    let pixels = Vec.filled(400u64 * 200u64 * 4, 0u8)
+    for y in 0..200u32 {
+        for x in 0..400u32 {
+            let i = (y.to_u64() * 400 + x.to_u64()) * 4
+            pixels[i] = if x < 200 { 255 } else { 0 }
+            pixels[i + 1] = 0
+            pixels[i + 2] = if x < 200 { 0 } else { 255 }
+            pixels[i + 3] = 255
+        }
+    }
+    let png = try { image.png_encode(image.Image { w: 400, h: 200, pixels: move pixels })? } catch { e => fail image_error(e, "encode") }
+    let plan = FitPlan {
+        size: .Some(Size { w: 100, h: 100 }),
+        max_edge: .None,
+        mode: .Crop,
+        background: Rgba.white(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let out = process_image(png, plan)?
+    assert out.width == 100 && out.height == 100
+    let img = decode_ok(out.bytes)?
+    let left = pixel_at(img, 5, 50)
+    let right = pixel_at(img, 95, 50)
+    assert left.r > 200 && left.b < 50
+    assert right.b > 200 && right.r < 50
+}
+
+test "info reports oriented dimensions and dominant color" {
+    let png = solid_png(40, 20, rgb(51, 102, 153))?
+    let info = image_info(png)?
+    assert info.width == 40 && info.height == 20
+    assert info.format == "png"
+    assert info.aspect == 2.0
+    assert info.aspect_ratio == "2:1"
+    assert info.dominant_color == "#336699"
+    assert info.has_alpha == false
+    assert info.orientation == 1
+    assert info.bytes == png.len()
+    assert std.json.encode(info).contains("\"dominant_color\":\"#336699\"")
+}
+
+test "jpeg conversion flattens alpha and respects max bytes failure" {
+    let png = solid_png(32, 32, Rgba { r: 255, g: 0, b: 0, a: 128 })?
+    let out = convert_image(png, .Some(.Jpeg), 80, Rgba.white(), .None, true)?
+    assert out.format == .Jpeg
+    let img = decode_ok(out.bytes)?
+    assert img.w == 32 && img.h == 32
+    let p = pixel_at(img, 16, 16)
+    assert p.r > 200 && p.g > 80 && p.g < 200
+
+    let tiny_failed = try { let _ = convert_image(png, .Some(.Jpeg), 90, Rgba.white(), .Some(10), true)?; false } catch {
+        Error.Output { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Input { .. } => false,
+    }
+    assert tiny_failed
+    let png_failed = try { let _ = convert_image(png, .Some(.Png), 90, Rgba.white(), .Some(1), true)?; false } catch {
+        Error.Output { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Input { .. } => false,
+    }
+    assert png_failed
+}
+
+test "webp round trip" {
+    let png = solid_png(24, 16, rgb(12, 34, 56))?
+    let out = convert_image(png, .Some(.Webp), 82, Rgba.white(), .None, true)?
+    assert out.format == .Webp
+    let img = decode_ok(out.bytes)?
+    assert img.w == 24 && img.h == 16
+    assert pixel_at(img, 4, 4) == rgb(12, 34, 56)
+}
+
+test "exif orientation parser and transform" {
+    let bytes = Vec.new<u8>()
+    bytes.push_byte(0xFF)
+    bytes.push_byte(0xD8)
+    bytes.push_byte(0xFF)
+    bytes.push_byte(0xE1)
+    bytes.push_byte(0x00)
+    bytes.push_byte(0x22)
+    for b in [0x45u8, 0x78, 0x69, 0x66, 0x00, 0x00] { bytes.push_byte(b) }
+    for b in [0x49u8, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+              0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+              0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] { bytes.push_byte(b) }
+    bytes.push_byte(0xFF)
+    bytes.push_byte(0xD9)
+    assert exif_orientation(bytes) == 6
+
+    let pixels = Vec.filled(8u64, 0u8)
+    pixels[0] = 255
+    pixels[3] = 255
+    pixels[4] = 0
+    pixels[5] = 0
+    pixels[6] = 255
+    pixels[7] = 255
+    let img = image.Image { w: 2, h: 1, pixels: move pixels }
+    let rotated = apply_orientation(img, 6)
+    assert rotated.w == 1 && rotated.h == 2
+    assert pixel_at(rotated, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(rotated, 0, 1) == rgb(0, 0, 255)
+    assert orientation_swaps(6) && !orientation_swaps(3)
+}
