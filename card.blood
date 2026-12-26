@@ -148,24 +148,33 @@ fn resolve_theme(spec: CardSpec) -> CardTheme fails { Error } {
 }
 
 fn resolve_tone(tone: str, text: str, th: CardTheme, fallback: Rgba) -> ToneResult {
+    // A signed value picks its own arrow direction; an explicit tone only
+    // picks the color. Otherwise "-29.8% (good)" renders an up arrow.
+    let body = text.trim()
+    let sign: i8 = if body.len() > 0 && body.byte(0) == 43 {
+        1
+    } else if body.len() > 0 && body.byte(0) == 45 {
+        -1
+    } else {
+        0
+    }
     let name = ascii_lower(tone.trim())
     if name.len() == 0 || name == "auto" {
-        let body = text.trim()
-        if body.len() > 0 && body.byte(0) == 43 {
+        if sign > 0 {
             return ToneResult { color: th.positive, direction: 1 }
         }
-        if body.len() > 0 && body.byte(0) == 45 {
+        if sign < 0 {
             return ToneResult { color: th.negative, direction: -1 }
         }
         return ToneResult { color: fallback, direction: 0 }
     }
     if name == "positive" || name == "good" || name == "up" || name == "green" {
-        return ToneResult { color: th.positive, direction: 1 }
+        return ToneResult { color: th.positive, direction: if sign != 0 { sign } else { 1 } }
     }
     if name == "negative" || name == "bad" || name == "down" || name == "red" {
-        return ToneResult { color: th.negative, direction: -1 }
+        return ToneResult { color: th.negative, direction: if sign != 0 { sign } else { -1 } }
     }
-    ToneResult { color: fallback, direction: 0 }
+    ToneResult { color: fallback, direction: sign }
 }
 
 fn row_value_color(row: RowSpec, th: CardTheme, accent: Rgba) -> Rgba {
@@ -193,7 +202,7 @@ fn compute_layout(spec: CardSpec, logo_w: f64, logo_h: f64) -> CardLayout {
     let has_badge = spec.badge.len() > 0
     let badge_max_text = std.f64.max(40.0, content_w * 0.42 - badge_size_base * 1.5)
     let badge_size = if has_badge { fit_text_size(spec.badge, badge_size_base, 11.0, badge_max_text) } else { badge_size_base }
-    let badge_pad = badge_size * 0.75
+    let badge_pad = badge_size * 0.95
     let badge_w = if has_badge { text_width(spec.badge, badge_size) + 2.0 * badge_pad } else { 0.0 }
     let badge_h = if has_badge { badge_size * 1.85 } else { 0.0 }
     let brand_h = if has_brand { brand_size * 1.05 } else { 0.0 }
@@ -353,7 +362,7 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
 
     // Background and a soft accent orb anchored in the top-right corner.
     emit_rect(mut svg, 0.0, 0.0, w, h, 0.0, th.background, .None, 0.0)
-    emit_ellipse(mut svg, w * 0.94, h * 0.02, w * 0.30, h * 0.58, tint(th.background, th.accent, 22))
+    emit_ellipse(mut svg, w * 0.96, h * 0.0, w * 0.23, h * 0.44, tint(th.background, th.accent, 14))
 
     // Header: logo is composited after rasterization; brand text and badge live in SVG.
     if layout.has_header {
@@ -365,8 +374,8 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
         if spec.badge.len() > 0 {
             let bx = w - layout.pad_x - layout.badge_w
             let by = layout.pad_y + (layout.header_h - layout.badge_h) / 2.0
-            emit_rect(mut svg, bx, by, layout.badge_w, layout.badge_h, layout.badge_h / 2.0, tint(th.background, th.accent, 30), .None, 0.0)
-            emit_text(mut svg, spec.badge, bx + layout.badge_pad, by + layout.badge_h / 2.0 + layout.badge_size * 0.35, layout.badge_size, th.accent, WEIGHT_SEMIBOLD)
+            emit_rect(mut svg, bx, by, layout.badge_w, layout.badge_h, layout.badge_h / 2.0, th.accent, .None, 0.0)
+            emit_text(mut svg, spec.badge, bx + layout.badge_pad, by + layout.badge_h / 2.0 + layout.badge_size * 0.35, layout.badge_size, th.background, WEIGHT_SEMIBOLD)
         }
     }
 
@@ -386,7 +395,7 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
             li += 1
         }
         y += lines.len().to_f64() * tsize * 1.24
-        y += tsize * 0.28
+        y += tsize * 0.55
     }
     if has_hero {
         let has_sections = has_kpi_section || has_row_section
@@ -489,25 +498,58 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
                 let inner_w = box_w - 2.0 * kpi_pad
                 let label_size = clamp_f64(kpi_h * 0.17, 11.0, 19.0)
                 let delta_present = kpi.delta.len() > 0
-                let delta_size = if delta_present { clamp_f64(kpi_h * 0.14, 10.0, 16.0) } else { 0.0 }
-                let label_gap = label_size * 0.50
+                let delta_size = if delta_present { clamp_f64(kpi_h * 0.20, 11.0, 19.0) } else { 0.0 }
+                let label_gap = label_size * 0.55
                 let value_size = clamp_f64(kpi_h * 0.32, 16.0, 44.0)
-                let reserve_delta = if delta_present { delta_size * 1.34 } else { 0.0 }
+                // When label+value+delta doesn't fit stacked in the box
+                // (short dense boxes, or a delta on a tall box), the delta
+                // sits inline beside the value instead of shrinking the
+                // value below its sibling KPIs' size.
+                let stacked_h = label_size + label_gap + value_size + delta_size * 1.80
+                let inline_delta = delta_present && stacked_h > kpi_h - 2.0 * kpi_pad
+                let reserve_delta = if delta_present && !inline_delta { delta_size * 1.80 } else { 0.0 }
                 let max_value_h = kpi_h - 2.0 * kpi_pad - label_size - label_gap - reserve_delta
                 if max_value_h > 10.0 && value_size > max_value_h { value_size = max_value_h }
                 if value_size < 9.0 { value_size = 9.0 }
                 value_size = fit_text_size(kpi.value, value_size, 8.0, inner_w)
                 label_size = fit_text_size(kpi.label, label_size, 8.0, inner_w)
-                let label_base = by + kpi_pad + label_size
+                // Shrink the value (then the delta) until the whole group
+                // fits the box; in dense cards the scaled-down box is
+                // shorter than label+value+delta at their minimum sizes.
+                let avail_h = kpi_h - 2.0 * kpi_pad
+                let group_h = label_size + label_gap + value_size + reserve_delta
+                if group_h > avail_h {
+                    let excess = group_h - avail_h
+                    value_size = std.f64.max(8.0, value_size - excess)
+                    group_h = label_size + label_gap + value_size + reserve_delta
+                }
+                if group_h > avail_h && delta_present && !inline_delta {
+                    let excess = group_h - avail_h
+                    delta_size = std.f64.max(8.0, delta_size - excess / 1.80)
+                    reserve_delta = delta_size * 1.80
+                    group_h = label_size + label_gap + value_size + reserve_delta
+                }
+                // Center the group in the box instead of pinning it to the
+                // top (which stranded a no-delta KPI in dead space).
+                let slack = kpi_h - 2.0 * kpi_pad - group_h
+                let group_top = by + kpi_pad + if slack > 0.0 { slack / 2.0 } else { 0.0 }
+                let label_base = group_top + label_size
                 emit_text(mut svg, kpi.label, bx + kpi_pad, label_base, label_size, th.muted, WEIGHT_MEDIUM)
                 let value_top = label_base + label_gap
                 let value_base = value_top + value_size
                 emit_text(mut svg, kpi.value, bx + kpi_pad, value_base, value_size, th.fg, WEIGHT_BOLD)
                 if delta_present {
                     let dtone = resolve_tone(kpi.delta_tone, kpi.delta, th, th.accent)
-                    delta_size = fit_text_size(kpi.delta, delta_size, 8.0, inner_w)
-                    let delta_base = value_base + delta_size * 1.24
-                    emit_text(mut svg, kpi.delta, bx + kpi_pad, delta_base, delta_size, dtone.color, WEIGHT_SEMIBOLD)
+                    if inline_delta {
+                        let gap = delta_size * 0.55
+                        let vw = text_width(kpi.value, value_size)
+                        delta_size = fit_text_size(kpi.delta, delta_size, 8.0, inner_w - vw - gap)
+                        emit_text(mut svg, kpi.delta, bx + kpi_pad + vw + gap, value_base, delta_size, dtone.color, WEIGHT_SEMIBOLD)
+                    } else {
+                        delta_size = fit_text_size(kpi.delta, delta_size, 8.0, inner_w)
+                        let delta_base = value_base + delta_size * 1.55
+                        emit_text(mut svg, kpi.delta, bx + kpi_pad, delta_base, delta_size, dtone.color, WEIGHT_SEMIBOLD)
+                    }
                 }
                 i += 1
             }

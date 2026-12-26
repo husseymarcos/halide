@@ -25,6 +25,9 @@ test "fmt_fixed formats decimals" {
 
 test "font measures ascii and accents" {
     assert text_width("Hello", 100.0) > 200.0
+    // Tracking separates glyphs whose paths nearly touch at full advance.
+    assert text_width("Hello", 100.0) > 260.0
+    assert text_width("ii", 100.0) > text_width("i", 100.0) * 2.0
     let plain = glyph_for(101)
     let acute = glyph_for(233)
     assert plain.advance == acute.advance
@@ -82,8 +85,11 @@ test "signed delta tones" {
     let up = resolve_tone("auto", "+12%", th, th.accent)
     assert up.direction == 1
     assert up.color == th.positive
+    // An explicit tone wins the color, but the sign wins the arrow.
     let overridden = resolve_tone("positive", "-29.8%", th, th.accent)
-    assert overridden.color == th.positive && overridden.direction == 1
+    assert overridden.color == th.positive && overridden.direction == -1
+    let unsigned = resolve_tone("positive", "29.8%", th, th.accent)
+    assert unsigned.color == th.positive && unsigned.direction == 1
     let neutral = resolve_tone("auto", "same", th, th.accent)
     assert neutral.direction == 0 && neutral.color == th.accent
 }

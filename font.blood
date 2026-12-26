@@ -9,10 +9,14 @@ pub struct Glyph {
     pub advance: f64,
 }
 
-pub const WEIGHT_REGULAR: f64 = 0.058
-pub const WEIGHT_MEDIUM: f64 = 0.072
-pub const WEIGHT_SEMIBOLD: f64 = 0.086
-pub const WEIGHT_BOLD: f64 = 0.102
+pub const WEIGHT_REGULAR: f64 = 0.078
+pub const WEIGHT_MEDIUM: f64 = 0.098
+pub const WEIGHT_SEMIBOLD: f64 = 0.118
+pub const WEIGHT_BOLD: f64 = 0.14
+
+/// Extra space between glyphs, in em. Glyph paths nearly reach their
+/// advance width, so without tracking neighbouring strokes touch.
+pub const TRACKING: f64 = 0.08
 
 /// Format a finite number with `decimals` fractional digits.
 pub fn fmt_fixed(x: f64, decimals: u64) -> str {
@@ -367,9 +371,14 @@ pub fn glyph_for(cp: u32) -> Glyph {
 
 pub fn text_width(text: str, size: f64) -> f64 {
     let units: f64 = 0.0
+    let glyphs: f64 = 0.0
     for c in text.chars() {
         let g = glyph_for(c)
         units += g.advance
+        glyphs += 1.0
+    }
+    if glyphs > 1.0 {
+        units += TRACKING * (glyphs - 1.0)
     }
     units * size
 }
@@ -433,7 +442,7 @@ pub fn emit_text(mut svg: str, text: str, x: f64, baseline: f64, size: f64, colo
     for c in text.chars() {
         let g = glyph_for(c)
         push_svg_text_path(mut svg, g, cursor, baseline, size, color, weight)
-        cursor += g.advance * size
+        cursor += (g.advance + TRACKING) * size
     }
 }
 
