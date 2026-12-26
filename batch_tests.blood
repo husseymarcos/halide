@@ -1,0 +1,68 @@
+namespace halide
+
+fn batch_test_png(w: u32, h: u32, c: Rgba) -> Vec<u8> fails { Error } {
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    let total = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let at = i * 4
+        pixels[at] = c.r
+        pixels[at + 1] = c.g
+        pixels[at + 2] = c.b
+        pixels[at + 3] = c.a
+        i += 1
+    }
+    try { image.png_encode(image.Image { w, h, pixels: move pixels })? } catch { e => fail image_error(e, "test encode") }
+}
+
+fn batch_plan(max_edge: u32, format: Option<SaveFormat>) -> FitPlan {
+    FitPlan {
+        size: .None,
+        max_edge: .Some(max_edge),
+        mode: .Contain,
+        background: Rgba.white(),
+        format,
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+}
+
+test "batch processes nested images in parallel" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/in/sub")?
+        std.sys.Fs.write("/in/a.png", batch_test_png(200, 100, Rgba { r: 200, g: 10, b: 10, a: 255 })?)?
+        std.sys.Fs.write("/in/sub/b.png", batch_test_png(100, 200, Rgba { r: 10, g: 10, b: 200, a: 255 })?)?
+        std.sys.Fs.write("/in/notes.txt", std.bytes.of_str("ignore me"))?
+        std.sys.Fs.write("/in/.hidden.png", batch_test_png(10, 10, Rgba.white())?)?
+        let report = run_batch("/in", "/out", batch_plan(100, .Some(.Webp)))?
+        assert report.summary.processed == 2
+        assert report.summary.failed == 0
+        assert report.failures.len() == 0
+        assert report.summary.input_bytes > 0 && report.summary.output_bytes > 0
+        let a = std.sys.Fs.read("/out/a.webp")?
+        let b = std.sys.Fs.read("/out/sub/b.webp")?
+        let img_a = try { image.decode(a, image.Caps.default())? } catch { e => fail image_error(e, "decode") }
+        let img_b = try { image.decode(b, image.Caps.default())? } catch { e => fail image_error(e, "decode") }
+        assert img_a.w == 100 && img_a.h == 50
+        assert img_b.w == 50 && img_b.h == 100
+    }
+}
+
+test "batch keeps format and reports bad images" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/good.png", batch_test_png(80, 40, Rgba { r: 1, g: 2, b: 3, a: 255 })?)?
+        std.sys.Fs.write("/src/broken.png", std.bytes.of_str("not an image"))?
+        let report = run_batch("/src", "/dst", batch_plan(1200, .None))?
+        assert report.summary.processed == 1
+        assert report.summary.failed == 1
+        assert report.failures.len() == 1
+        assert report.failures[0].contains("broken.png")
+        assert std.sys.Fs.exists("/dst/good.png")?
+        // Nothing upscales when the image already fits under --max.
+        let out = std.sys.Fs.read("/dst/good.png")?
+        let img = try { image.decode(out, image.Caps.default())? } catch { e => fail image_error(e, "decode") }
+        assert img.w == 80 && img.h == 40
+    }
+}

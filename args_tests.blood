@@ -1,0 +1,123 @@
+namespace halide
+
+fn expect_usage(args: [str]) -> bool {
+    try { let _ = parse_command(args)?; false } catch {
+        Error.Usage { .. } => true,
+        Error.Input { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+}
+
+test "fit arguments build a plan" {
+    let cmd = parse_command(["fit", "supplier-photo.jpg", "--size", "800x800", "--pad", "white", "--webp", "-o", "sku-104.webp"])?
+    match move cmd {
+        Command.Fit { input, output, plan } => {
+            assert input == "supplier-photo.jpg"
+            assert output == "sku-104.webp"
+            assert plan.mode == .Pad
+            let box = plan.size ?? Size { w: 0, h: 0 }
+            assert box.w == 800 && box.h == 800
+            assert plan.background == Rgba.white()
+            assert plan.format == .Some(.Webp)
+            assert plan.quality == 82
+        },
+        _ => assert false,
+    }
+}
+
+test "format inference and explicit override" {
+    let a = parse_command(["fit", "in.jpg", "-o", "out.webp"])?
+    match move a {
+        Command.Fit { plan, .. } => assert plan.format == .Some(.Webp),
+        _ => assert false,
+    }
+    let b = parse_command(["fit", "in.jpg", "--png", "-o", "out.webp"])?
+    match move b {
+        Command.Fit { plan, .. } => assert plan.format == .Some(.Png),
+        _ => assert false,
+    }
+    let c = parse_command(["convert", "in.png", "-o", "out.jpg", "--quality=90", "--max-bytes", "50000"])?
+    match move c {
+        Command.Convert { plan, .. } => {
+            assert plan.mode == .None
+            assert plan.format == .Some(.Jpeg)
+            assert plan.quality == 90
+            assert plan.max_bytes == .Some(50000u64)
+        },
+        _ => assert false,
+    }
+    let d = parse_command(["fit", "in.jpg", "-o", "out.bin", "--max=1200", "--jpeg"])?
+    match move d {
+        Command.Fit { plan, .. } => {
+            assert plan.mode == .Contain
+            assert plan.max_edge == .Some(1200u32)
+            assert plan.format == .Some(.Jpeg)
+        },
+        _ => assert false,
+    }
+    let crop_needs_size = try { let _ = parse_command(["fit", "in.jpg", "-o", "out.bin", "--crop"])?; false } catch {
+        Error.Usage { .. } => true,
+        Error.Input { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert crop_needs_size
+}
+
+test "batch arguments" {
+    let cmd = parse_command(["batch", "uploads/", "--out", "public/img/", "--max", "1200", "--strip", "--webp"])?
+    match move cmd {
+        Command.Batch { input_dir, output_dir, plan } => {
+            assert input_dir == "uploads/"
+            assert output_dir == "public/img/"
+            assert plan.max_edge == .Some(1200u32)
+            assert plan.format == .Some(.Webp)
+            assert plan.mode == .Contain
+        },
+        _ => assert false,
+    }
+    let cmd2 = parse_command(["batch", "u", "--out", "o", "--size", "400x300", "--crop", "--png"])?
+    match move cmd2 {
+        Command.Batch { plan, .. } => {
+            assert plan.mode == .Crop
+            assert plan.size == .Some(Size { w: 400, h: 300 })
+            assert plan.format == .Some(.Png)
+        },
+        _ => assert false,
+    }
+}
+
+test "info and card arguments" {
+    let info = parse_command(["info", "photo.png", "--json"])?
+    match move info {
+        Command.Info { input, json } => {
+            assert input == "photo.png"
+            assert json
+        },
+        _ => assert false,
+    }
+    let card = parse_command(["card", "savings.json", "-o", "whatsapp-card.png"])?
+    match move card {
+        Command.Card { spec, output } => {
+            assert spec == "savings.json"
+            assert output == "whatsapp-card.png"
+        },
+        _ => assert false,
+    }
+    assert parse_command(["--help"])? is Command.Help
+    assert parse_command(["version"])? is Command.Version
+}
+
+test "usage errors are reported" {
+    assert expect_usage(["fit", "--size", "800x800", "-o", "x.png"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "0x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "800x800", "--max", "500"])
+    assert expect_usage(["fit", "a", "-o", "b", "--crop"])
+    assert expect_usage(["fit", "a", "-o", "b", "--crop", "--pad", "white", "--size", "10x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--pad", "chartreuse", "--size", "10x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--quality", "101"])
+    assert expect_usage(["fit", "a", "--bogus"])
+    assert expect_usage(["convert", "a.png", "-o", "b.jpg", "--size", "100x100"])
+    assert expect_usage(["info", "a", "--webp"])
+    assert expect_usage(["card", "a.json"])
+    assert expect_usage(["nope"])
+    assert expect_usage(["fit", "a", "-o", "b", "--max", "0"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "99999x10"])
+}

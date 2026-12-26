@@ -1,0 +1,75 @@
+namespace halide
+
+/// Everything Halide reports to a user: bad arguments, unreadable input and
+/// output that could not be produced.
+@derive(Eq, Show)
+pub enum Error {
+    Usage { message: str },
+    Io { message: str },
+    Input { message: str },
+    Output { message: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Usage { message } => message.clone(),
+        .Io { message } => message.clone(),
+        .Input { message } => message.clone(),
+        .Output { message } => message.clone(),
+    }
+}
+
+pub fn Error.is_usage(e: Error) -> bool {
+    match e {
+        .Usage { .. } => true,
+        .Io { .. } | .Input { .. } | .Output { .. } => false,
+    }
+}
+
+pub fn usage(message: str) -> Error {
+    Error.Usage { message: message.clone() }
+}
+
+pub fn io_error(e: std.sys.IoError, context: str) -> Error {
+    let message = context.clone()
+    message.push(" (")
+    message.push(e.path)
+    message.push("): ")
+    message.push("${e.kind}")
+    Error.Io { message }
+}
+
+pub fn malformed_text(context: str) -> Error {
+    let message = context.clone()
+    message.push(": text is not valid UTF-8")
+    Error.Input { message }
+}
+
+pub fn image_error(e: image.Error, context: str) -> Error {
+    let message = context.clone()
+    match e {
+        .Malformed => message.push(": malformed or truncated image"),
+        .Unsupported => message.push(": unsupported image format or mode"),
+        .PixelLimit { w, h } => {
+            message.push(": image ${w}x${h} exceeds the pixel budget")
+        },
+    }
+    Error.Input { message }
+}
+
+pub fn output_error(context: str, detail: str) -> Error {
+    let message = context.clone()
+    message.push(": ")
+    message.push(detail)
+    Error.Output { message }
+}
+
+pub fn svg_error(e: svg.Error, context: str) -> Error {
+    let message = context.clone()
+    match e {
+        .CanvasTooLarge => message.push(": canvas is too large"),
+        .InvalidDimension => message.push(": invalid canvas dimensions"),
+        .LimitExceeded => message.push(": SVG rendering limit exceeded"),
+    }
+    Error.Output { message }
+}

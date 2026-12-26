@@ -1,0 +1,660 @@
+namespace halide
+
+@derive(std.Json)
+pub struct KpiSpec {
+    label: str = "",
+    value: str = "",
+    delta: str = "",
+    delta_tone: str = "auto",
+}
+
+@derive(std.Json)
+pub struct RowSpec {
+    label: str = "",
+    value: str = "",
+    note: str = "",
+    highlight: bool = false,
+    tone: str = "auto",
+}
+
+@derive(std.Json)
+pub struct CardSpec {
+    width: u64 = 1200,
+    height: u64 = 630,
+    theme: str = "light",
+    accent: str = "#16a34a",
+    background: Option<str> = .None,
+    brand: str = "",
+    logo: Option<str> = .None,
+    badge: str = "",
+    title: str = "",
+    hero: str = "",
+    delta: str = "",
+    delta_tone: str = "auto",
+    footer: str = "",
+    kpis: Vec<KpiSpec> = [],
+    rows: Vec<RowSpec> = [],
+}
+
+pub fn parse_card_spec(text: str) -> CardSpec fails { Error } {
+    let spec = try { std.json.decode<CardSpec>(text)? } catch { e => {
+        let message = "invalid card spec: "
+        message.push(e.format())
+        fail Error.Input { message }
+    } }
+    spec
+}
+
+@derive(Copy)
+struct CardTheme {
+    background: Rgba,
+    fg: Rgba,
+    muted: Rgba,
+    card: Rgba,
+    border: Rgba,
+    positive: Rgba,
+    negative: Rgba,
+    accent: Rgba,
+}
+
+@derive(Copy)
+struct ToneResult {
+    color: Rgba,
+    direction: i8,
+}
+
+struct CardLayout {
+    w: f64,
+    h: f64,
+    pad_x: f64,
+    pad_y: f64,
+    content_w: f64,
+    brand_size: f64,
+    badge_size: f64,
+    badge_pad: f64,
+    badge_w: f64,
+    badge_h: f64,
+    header_h: f64,
+    has_header: bool,
+    footer_size: f64,
+    footer_baseline: f64,
+    has_footer: bool,
+    content_top: f64,
+    content_bottom: f64,
+    logo_x: f64,
+    logo_y: f64,
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn resolve_theme(spec: CardSpec) -> CardTheme fails { Error } {
+    let name = ascii_lower(spec.theme.trim())
+    let base_bg: Rgba = Rgba { r: 248, g: 250, b: 252, a: 255 }
+    let base_fg: Rgba = Rgba { r: 15, g: 23, b: 42, a: 255 }
+    let base_muted: Rgba = Rgba { r: 100, g: 116, b: 139, a: 255 }
+    let base_card: Rgba = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    let base_border: Rgba = Rgba { r: 226, g: 232, b: 240, a: 255 }
+    let base_positive: Rgba = Rgba { r: 22, g: 163, b: 74, a: 255 }
+    let base_negative: Rgba = Rgba { r: 220, g: 38, b: 38, a: 255 }
+    let base_accent: Rgba = Rgba { r: 22, g: 163, b: 74, a: 255 }
+    let bg = base_bg
+    let fg = base_fg
+    let muted = base_muted
+    let card = base_card
+    let border = base_border
+    let positive = base_positive
+    let negative = base_negative
+    let default_accent = base_accent
+    if name == "dark" {
+        bg = Rgba { r: 11, g: 18, b: 32, a: 255 }
+        fg = Rgba { r: 248, g: 250, b: 252, a: 255 }
+        muted = Rgba { r: 148, g: 163, b: 184, a: 255 }
+        card = Rgba { r: 17, g: 28, b: 49, a: 255 }
+        border = Rgba { r: 34, g: 48, b: 74, a: 255 }
+        positive = Rgba { r: 74, g: 222, b: 128, a: 255 }
+        negative = Rgba { r: 248, g: 113, b: 113, a: 255 }
+        default_accent = Rgba { r: 34, g: 197, b: 94, a: 255 }
+    } else if name != "light" && name.len() != 0 {
+        let message = "unknown theme '"
+        message.push(spec.theme)
+        message.push("' (use light or dark)")
+        fail Error.Input { message }
+    }
+    if spec.background is .Some(bg_text) {
+        let .Some(c) = parse_color(bg_text) else {
+            fail Error.Input { message: "invalid background color: $bg_text" }
+        }
+        bg = c
+    }
+    let accent = default_accent
+    if spec.accent.len() > 0 {
+        let .Some(c) = parse_color(spec.accent) else {
+            fail Error.Input { message: "invalid accent color: ${spec.accent}" }
+        }
+        accent = c
+    }
+    CardTheme {
+        background: bg,
+        fg,
+        muted,
+        card,
+        border,
+        positive,
+        negative,
+        accent,
+    }
+}
+
+fn resolve_tone(tone: str, text: str, th: CardTheme, fallback: Rgba) -> ToneResult {
+    let name = ascii_lower(tone.trim())
+    if name.len() == 0 || name == "auto" {
+        let body = text.trim()
+        if body.len() > 0 && body.byte(0) == 43 {
+            return ToneResult { color: th.positive, direction: 1 }
+        }
+        if body.len() > 0 && body.byte(0) == 45 {
+            return ToneResult { color: th.negative, direction: -1 }
+        }
+        return ToneResult { color: fallback, direction: 0 }
+    }
+    if name == "positive" || name == "good" || name == "up" || name == "green" {
+        return ToneResult { color: th.positive, direction: 1 }
+    }
+    if name == "negative" || name == "bad" || name == "down" || name == "red" {
+        return ToneResult { color: th.negative, direction: -1 }
+    }
+    ToneResult { color: fallback, direction: 0 }
+}
+
+fn row_value_color(row: RowSpec, th: CardTheme, accent: Rgba) -> Rgba {
+    if row.highlight { return accent }
+    let name = ascii_lower(row.tone.trim())
+    if name == "positive" || name == "good" || name == "up" || name == "green" {
+        return th.positive
+    }
+    if name == "negative" || name == "bad" || name == "down" || name == "red" {
+        return th.negative
+    }
+    if name == "accent" { return accent }
+    th.fg
+}
+
+fn compute_layout(spec: CardSpec, logo_w: f64, logo_h: f64) -> CardLayout {
+    let w = spec.width.to_f64()
+    let h = spec.height.to_f64()
+    let pad_x = std.f64.max(40.0, w * 0.075)
+    let pad_y = std.f64.max(28.0, h * 0.082)
+    let content_w = w - 2.0 * pad_x
+    let brand_size = clamp_f64(w * 0.022, 16.0, 26.0)
+    let badge_size_base = clamp_f64(w * 0.019, 13.0, 21.0)
+    let has_brand = spec.brand.len() > 0
+    let has_badge = spec.badge.len() > 0
+    let badge_max_text = std.f64.max(40.0, content_w * 0.42 - badge_size_base * 1.5)
+    let badge_size = if has_badge { fit_text_size(spec.badge, badge_size_base, 11.0, badge_max_text) } else { badge_size_base }
+    let badge_pad = badge_size * 0.75
+    let badge_w = if has_badge { text_width(spec.badge, badge_size) + 2.0 * badge_pad } else { 0.0 }
+    let badge_h = if has_badge { badge_size * 1.85 } else { 0.0 }
+    let brand_h = if has_brand { brand_size * 1.05 } else { 0.0 }
+    let header_h = std.f64.max(std.f64.max(logo_h, brand_h), badge_h)
+    let has_header = header_h > 0.0
+    let header_gap = if has_header { std.f64.max(14.0, h * 0.04) } else { 0.0 }
+    let content_top = pad_y + header_h + header_gap
+    let footer_size = clamp_f64(w * 0.0155, 12.0, 19.0)
+    let has_footer = spec.footer.len() > 0
+    let footer_baseline = h - pad_y - footer_size * 0.16
+    let footer_reserved = if has_footer { footer_size * 1.75 + std.f64.max(14.0, h * 0.032) } else { 0.0 }
+    let content_bottom = footer_baseline - footer_reserved
+    let logo_x = pad_x
+    let logo_y = pad_y + (header_h - logo_h) / 2.0
+    CardLayout {
+        w,
+        h,
+        pad_x,
+        pad_y,
+        content_w,
+        brand_size,
+        badge_size,
+        badge_pad,
+        badge_w,
+        badge_h,
+        header_h,
+        has_header,
+        footer_size,
+        footer_baseline,
+        has_footer,
+        content_top,
+        content_bottom,
+        logo_x,
+        logo_y,
+    }
+}
+
+fn emit_rect(mut svg: str, x: f64, y: f64, w: f64, h: f64, rx: f64, fill: Rgba, stroke: Option<Rgba>, stroke_w: f64) {
+    svg.push("<rect x=\"")
+    svg.push(fmt_fixed(x, 2))
+    svg.push("\" y=\"")
+    svg.push(fmt_fixed(y, 2))
+    svg.push("\" width=\"")
+    svg.push(fmt_fixed(w, 2))
+    svg.push("\" height=\"")
+    svg.push(fmt_fixed(h, 2))
+    if rx > 0.0 {
+        svg.push("\" rx=\"")
+        svg.push(fmt_fixed(rx, 2))
+        svg.push("\" ry=\"")
+        svg.push(fmt_fixed(rx, 2))
+    }
+    svg.push("\" fill=\"")
+    svg.push(fill.hex())
+    svg.push("\"")
+    match stroke {
+        .Some(s) => {
+            svg.push(" stroke=\"")
+            svg.push(s.hex())
+            svg.push("\" stroke-width=\"")
+            svg.push(fmt_fixed(stroke_w, 2))
+            svg.push("\"")
+        },
+        .None => svg.push(" stroke=\"none\""),
+    }
+    svg.push("/>")
+}
+
+fn emit_ellipse(mut svg: str, cx: f64, cy: f64, rx: f64, ry: f64, fill: Rgba) {
+    svg.push("<ellipse cx=\"")
+    svg.push(fmt_fixed(cx, 2))
+    svg.push("\" cy=\"")
+    svg.push(fmt_fixed(cy, 2))
+    svg.push("\" rx=\"")
+    svg.push(fmt_fixed(rx, 2))
+    svg.push("\" ry=\"")
+    svg.push(fmt_fixed(ry, 2))
+    svg.push("\" fill=\"")
+    svg.push(fill.hex())
+    svg.push("\"/>")
+}
+
+fn emit_arrow(mut svg: str, cx: f64, cy: f64, size: f64, direction: i8, color: Rgba) {
+    if direction == 0 { return }
+    let half = size * 0.32
+    let wing = size * 0.26
+    let tip_y = if direction > 0 { cy - half } else { cy + half }
+    let tail_y = if direction > 0 { cy + half } else { cy - half }
+    let head_a = cy - direction.to_f64() * half * 0.42
+    let head_b = cy - direction.to_f64() * half * 0.42
+    let d = "M "
+    d.push(fmt_fixed(cx, 2))
+    d.push(" ")
+    d.push(fmt_fixed(tail_y, 2))
+    d.push(" L ")
+    d.push(fmt_fixed(cx, 2))
+    d.push(" ")
+    d.push(fmt_fixed(tip_y, 2))
+    d.push(" M ")
+    d.push(fmt_fixed(cx - wing, 2))
+    d.push(" ")
+    d.push(fmt_fixed(head_a, 2))
+    d.push(" L ")
+    d.push(fmt_fixed(cx, 2))
+    d.push(" ")
+    d.push(fmt_fixed(tip_y, 2))
+    d.push(" L ")
+    d.push(fmt_fixed(cx + wing, 2))
+    d.push(" ")
+    d.push(fmt_fixed(head_b, 2))
+    svg.push("<path d=\"")
+    svg.push(d)
+    svg.push("\" fill=\"none\" stroke=\"")
+    svg.push(color.hex())
+    svg.push("\" stroke-width=\"")
+    svg.push(fmt_fixed(std.f64.max(1.6, size * 0.13), 2))
+    svg.push("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+}
+
+fn title_lines(text: str, start_size: f64, min_size: f64, max_width: f64) -> (Vec<str>, f64) {
+    let size = start_size
+    let lines = wrap_text(text, size, max_width)
+    while lines.len() > 2 && size > min_size {
+        size -= 2.0
+        lines = wrap_text(text, size, max_width)
+    }
+    (lines, size)
+}
+
+priv fn card_svg(spec: CardSpec) -> str fails { Error } {
+    build_card_svg(spec, 0.0, 0.0)?
+}
+
+fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error } {
+    if spec.width < 64 || spec.height < 48 || spec.width > 4096 || spec.height > 4096
+        || spec.width * spec.height > 16_000_000 {
+        let message = "card dimensions must be between 64x48 and 4096x4096 (at most 16 million pixels), got "
+        message.push_u64(spec.width)
+        message.push("x")
+        message.push_u64(spec.height)
+        fail Error.Input { message }
+    }
+    let th = resolve_theme(spec)?
+    let layout = compute_layout(spec, logo_w, logo_h)
+    let w = layout.w
+    let h = layout.h
+    let svg = ""
+    svg.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    svg.push_u64(spec.width)
+    svg.push("\" height=\"")
+    svg.push_u64(spec.height)
+    svg.push("\" viewBox=\"0 0 ")
+    svg.push_u64(spec.width)
+    svg.push(" ")
+    svg.push_u64(spec.height)
+    svg.push("\">")
+
+    // Background and a soft accent orb anchored in the top-right corner.
+    emit_rect(mut svg, 0.0, 0.0, w, h, 0.0, th.background, .None, 0.0)
+    emit_ellipse(mut svg, w * 0.94, h * 0.02, w * 0.30, h * 0.58, tint(th.background, th.accent, 22))
+
+    // Header: logo is composited after rasterization; brand text and badge live in SVG.
+    if layout.has_header {
+        let brand_baseline = layout.pad_y + layout.header_h / 2.0 + layout.brand_size * 0.34
+        let brand_x = layout.pad_x + if logo_w > 0.0 { logo_w + std.f64.max(10.0, layout.brand_size * 0.55) } else { 0.0 }
+        if spec.brand.len() > 0 {
+            emit_text(mut svg, spec.brand, brand_x, brand_baseline, layout.brand_size, th.fg, WEIGHT_SEMIBOLD)
+        }
+        if spec.badge.len() > 0 {
+            let bx = w - layout.pad_x - layout.badge_w
+            let by = layout.pad_y + (layout.header_h - layout.badge_h) / 2.0
+            emit_rect(mut svg, bx, by, layout.badge_w, layout.badge_h, layout.badge_h / 2.0, tint(th.background, th.accent, 30), .None, 0.0)
+            emit_text(mut svg, spec.badge, bx + layout.badge_pad, by + layout.badge_h / 2.0 + layout.badge_size * 0.35, layout.badge_size, th.accent, WEIGHT_SEMIBOLD)
+        }
+    }
+
+    let y = layout.content_top
+    let has_hero = spec.hero.len() > 0
+    let has_kpi_section = spec.kpis.len() > 0
+    let has_row_section = spec.rows.len() > 0
+    let dense = has_kpi_section && has_row_section
+    if spec.title.len() > 0 {
+        let title_start = if dense { clamp_f64(w * 0.023, 16.0, 28.0) } else { clamp_f64(w * 0.027, 18.0, 34.0) }
+        let (lines, tsize) = title_lines(spec.title, title_start, 16.0, layout.content_w)
+        let title_color = if has_hero { th.muted } else { th.fg }
+        let li: u64 = 0
+        while li < lines.len() {
+            let baseline = y + tsize + li.to_f64() * tsize * 1.24
+            emit_text(mut svg, lines[li], layout.pad_x, baseline, tsize, title_color, WEIGHT_MEDIUM)
+            li += 1
+        }
+        y += lines.len().to_f64() * tsize * 1.24
+        y += tsize * 0.28
+    }
+    if has_hero {
+        let has_sections = has_kpi_section || has_row_section
+        let height_share: f64 = if dense { 0.08 } else if has_sections { 0.135 } else { 0.205 }
+        let desired = std.f64.min(w * 0.108, h * height_share)
+        let max_size = clamp_f64(desired, 36.0, 148.0)
+        let em = text_width(spec.hero, 1.0)
+        let fit = if em > 0.0 { layout.content_w / em } else { max_size }
+        let hsize = std.f64.min(max_size, fit)
+        emit_text(mut svg, spec.hero, layout.pad_x, y + hsize, hsize, th.fg, WEIGHT_BOLD)
+        y += hsize + hsize * 0.30
+    } else if spec.delta.len() > 0 {
+        y += 10.0
+    }
+    if spec.delta.len() > 0 {
+        let tone = resolve_tone(spec.delta_tone, spec.delta, th, th.accent)
+        let base_size = if dense { clamp_f64(w * 0.022, 14.0, 24.0) } else { clamp_f64(w * 0.028, 15.0, 32.0) }
+        let pad = base_size * 0.74
+        let icon_ratio = if tone.direction != 0 { 0.78 + 0.35 } else { 0.0 }
+        let avail = layout.content_w - 2.0 * pad - base_size * icon_ratio
+        let dsize = fit_text_size(spec.delta, base_size, 11.0, avail)
+        let pad_fit = dsize * 0.74
+        let icon_size = if tone.direction != 0 { dsize * 0.78 } else { 0.0 }
+        let icon_space = if tone.direction != 0 { dsize * (0.78 + 0.35) } else { 0.0 }
+        let text_w = text_width(spec.delta, dsize)
+        let pill_w = 2.0 * pad_fit + icon_space + text_w
+        let pill_h = dsize * 1.9
+        let pill_x = layout.pad_x
+        emit_rect(mut svg, pill_x, y, pill_w, pill_h, pill_h / 2.0, tint(th.background, tone.color, 30), .None, 0.0)
+        if tone.direction != 0 {
+            emit_arrow(mut svg, pill_x + pad_fit + icon_size / 2.0, y + pill_h / 2.0, icon_size, tone.direction, tone.color)
+        }
+        emit_text(mut svg, spec.delta, pill_x + pad_fit + icon_space, y + pill_h / 2.0 + dsize * 0.35, dsize, tone.color, WEIGHT_SEMIBOLD)
+        y += pill_h
+    }
+
+    let kpi_n = spec.kpis.len()
+    let row_n = spec.rows.len()
+    let section_gap = if dense { 16.0 } else { std.f64.max(14.0, h * 0.032) }
+    if kpi_n > 0 || row_n > 0 {
+        if y > layout.content_top { y += section_gap }
+        let avail = layout.content_bottom - y
+        let cols: u64 = if kpi_n == 0 { 0 } else if w >= 820.0 {
+            if kpi_n > 3 { 3 } else { kpi_n }
+        } else {
+            if kpi_n > 2 { 2 } else { kpi_n }
+        }
+        let kpi_rows = if cols == 0 { 0 } else { (kpi_n + cols - 1) / cols }
+        let kpi_gap = 14.0
+        let kpi_gap_y_base = if dense { 10.0 } else { 14.0 }
+        let rows_gap_base = if dense { 8.0 } else { 10.0 }
+        let box_w = if cols > 0 { (layout.content_w - kpi_gap * (cols - 1).to_f64()) / cols.to_f64() } else { 0.0 }
+        let kpi_h = if row_n > 0 { 82.0 } else { clamp_f64(h * 0.18, 96.0, 132.0) }
+        let row_h = if kpi_n > 0 { 46.0 } else { clamp_f64(h * 0.10, 50.0, 72.0) }
+        let kpi_gap_y = kpi_gap_y_base
+        let rows_gap = rows_gap_base
+        let between = section_gap
+        let raw_kpi = if kpi_rows > 0 { kpi_rows.to_f64() * kpi_h + (kpi_rows - 1).to_f64() * kpi_gap_y } else { 0.0 }
+        let raw_rows = if row_n > 0 { row_n.to_f64() * row_h + (row_n - 1).to_f64() * rows_gap } else { 0.0 }
+        let both = kpi_rows > 0 && row_n > 0
+        let gaps_total = (if both { between } else { 0.0 }) + (if kpi_rows > 1 { (kpi_rows - 1).to_f64() * kpi_gap_y } else { 0.0 }) + (if row_n > 1 { (row_n - 1).to_f64() * rows_gap } else { 0.0 })
+        let raw_total = raw_kpi + raw_rows + gaps_total
+        if raw_total > avail && raw_total > 0.0 {
+            let scale = (avail - gaps_total) / (raw_kpi + raw_rows)
+            if scale > 0.0 {
+                if kpi_rows > 0 {
+                    kpi_h = clamp_f64(kpi_h * scale, 56.0, kpi_h)
+                }
+                if row_n > 0 {
+                    row_h = clamp_f64(row_h * scale, 34.0, row_h)
+                }
+            }
+            let current = (if kpi_rows > 0 { kpi_rows.to_f64() * kpi_h } else { 0.0 })
+                + (if row_n > 0 { row_n.to_f64() * row_h } else { 0.0 }) + gaps_total
+            if current > avail {
+                kpi_gap_y = 8.0
+                rows_gap = 6.0
+                between = std.f64.max(10.0, section_gap * 0.7)
+                let gaps2 = (if both { between } else { 0.0 }) + (if kpi_rows > 1 { (kpi_rows - 1).to_f64() * kpi_gap_y } else { 0.0 }) + (if row_n > 1 { (row_n - 1).to_f64() * rows_gap } else { 0.0 })
+                let left = avail - gaps2
+                let weight_k = (if kpi_rows > 0 { kpi_rows.to_f64() * kpi_h } else { 0.0 })
+                    + (if row_n > 0 { row_n.to_f64() * row_h } else { 0.0 })
+                if weight_k > 0.0 && left > 0.0 {
+                    let k2 = left / weight_k
+                    if kpi_rows > 0 { kpi_h = std.f64.max(44.0, kpi_h * k2) }
+                    if row_n > 0 { row_h = std.f64.max(30.0, row_h * k2) }
+                }
+            }
+        }
+        if kpi_rows > 0 {
+            let kpi_pad = std.f64.max(10.0, std.f64.min(18.0, kpi_h * 0.14))
+            let i: u64 = 0
+            while i < kpi_n {
+                let kpi = spec.kpis[i]
+                let row = i / cols
+                let col = i % cols
+                let bx = layout.pad_x + col.to_f64() * (box_w + kpi_gap)
+                let by = y + row.to_f64() * (kpi_h + kpi_gap_y)
+                emit_rect(mut svg, bx, by, box_w, kpi_h, 16.0, th.card, .Some(th.border), 1.4)
+                let inner_w = box_w - 2.0 * kpi_pad
+                let label_size = clamp_f64(kpi_h * 0.17, 11.0, 19.0)
+                let delta_present = kpi.delta.len() > 0
+                let delta_size = if delta_present { clamp_f64(kpi_h * 0.14, 10.0, 16.0) } else { 0.0 }
+                let label_gap = label_size * 0.50
+                let value_size = clamp_f64(kpi_h * 0.32, 16.0, 44.0)
+                let reserve_delta = if delta_present { delta_size * 1.34 } else { 0.0 }
+                let max_value_h = kpi_h - 2.0 * kpi_pad - label_size - label_gap - reserve_delta
+                if max_value_h > 10.0 && value_size > max_value_h { value_size = max_value_h }
+                if value_size < 9.0 { value_size = 9.0 }
+                value_size = fit_text_size(kpi.value, value_size, 8.0, inner_w)
+                label_size = fit_text_size(kpi.label, label_size, 8.0, inner_w)
+                let label_base = by + kpi_pad + label_size
+                emit_text(mut svg, kpi.label, bx + kpi_pad, label_base, label_size, th.muted, WEIGHT_MEDIUM)
+                let value_top = label_base + label_gap
+                let value_base = value_top + value_size
+                emit_text(mut svg, kpi.value, bx + kpi_pad, value_base, value_size, th.fg, WEIGHT_BOLD)
+                if delta_present {
+                    let dtone = resolve_tone(kpi.delta_tone, kpi.delta, th, th.accent)
+                    delta_size = fit_text_size(kpi.delta, delta_size, 8.0, inner_w)
+                    let delta_base = value_base + delta_size * 1.24
+                    emit_text(mut svg, kpi.delta, bx + kpi_pad, delta_base, delta_size, dtone.color, WEIGHT_SEMIBOLD)
+                }
+                i += 1
+            }
+            y += kpi_rows.to_f64() * kpi_h + (kpi_rows - 1).to_f64() * kpi_gap_y
+            if row_n > 0 { y += between }
+        }
+        if row_n > 0 {
+            let rpad = std.f64.max(12.0, std.f64.min(24.0, row_h * 0.36))
+            let ri: u64 = 0
+            while ri < row_n {
+                let row = spec.rows[ri]
+                let top = y + ri.to_f64() * (row_h + rows_gap)
+                let highlighted = row.highlight
+                let fill = if highlighted { tint(th.card, th.accent, 26) } else { th.card }
+                let border = if highlighted { th.accent } else { th.border }
+                emit_rect(mut svg, layout.pad_x, top, layout.content_w, row_h, std.f64.min(14.0, row_h * 0.28), fill, .Some(border), if highlighted { 1.7 } else { 1.2 })
+                let inner_w = layout.content_w - 2.0 * rpad
+                let label_size = clamp_f64(row_h * 0.33, 12.0, 21.0)
+                let value_size = clamp_f64(row_h * 0.39, 13.0, 26.0)
+                let note_size = clamp_f64(row_h * 0.25, 10.0, 16.0)
+                let has_note = row.note.len() > 0
+                let min_gap = 14.0
+                let lw = text_width(row.label, label_size)
+                let vw = text_width(row.value, value_size)
+                if lw + vw + min_gap > inner_w && lw + vw > 0.0 {
+                    let k = (inner_w - min_gap) / (lw + vw)
+                    if k < 1.0 {
+                        label_size = std.f64.max(8.0, label_size * k)
+                        value_size = std.f64.max(9.0, value_size * k)
+                    }
+                }
+                if has_note {
+                    let group_h = label_size + note_size * 1.55
+                    let group_top = top + (row_h - group_h) / 2.0
+                    let label_base = group_top + label_size
+                    emit_text(mut svg, row.label, layout.pad_x + rpad, label_base, label_size, th.fg, WEIGHT_MEDIUM)
+                    let note_base = label_base + note_size * 1.55
+                    emit_text(mut svg, row.note, layout.pad_x + rpad, note_base, note_size, th.muted, WEIGHT_REGULAR)
+                    let vcolor = row_value_color(row, th, th.accent)
+                    let vx = layout.pad_x + layout.content_w - rpad - text_width(row.value, value_size)
+                    emit_text(mut svg, row.value, vx, label_base, value_size, vcolor, WEIGHT_BOLD)
+                } else {
+                    let base = top + row_h / 2.0 + label_size * 0.35
+                    emit_text(mut svg, row.label, layout.pad_x + rpad, base, label_size, th.fg, WEIGHT_MEDIUM)
+                    let vcolor = row_value_color(row, th, th.accent)
+                    let vx = layout.pad_x + layout.content_w - rpad - text_width(row.value, value_size)
+                    let vbase = top + row_h / 2.0 + value_size * 0.35
+                    emit_text(mut svg, row.value, vx, vbase, value_size, vcolor, WEIGHT_BOLD)
+                }
+                ri += 1
+            }
+        }
+    }
+
+    if layout.has_footer {
+        let sep_y = layout.footer_baseline - layout.footer_size * 1.75
+        emit_rect(mut svg, layout.pad_x, sep_y, layout.content_w, 1.5, 0.75, th.border, .None, 0.0)
+        let bar_w = layout.footer_size * 1.25
+        let bar_h = std.f64.max(3.0, layout.footer_size * 0.17)
+        let bar_cy = layout.footer_baseline - layout.footer_size * 0.36
+        emit_rect(mut svg, layout.pad_x, bar_cy - bar_h / 2.0, bar_w, bar_h, bar_h / 2.0, th.accent, .None, 0.0)
+        let fx = layout.pad_x + bar_w + layout.footer_size * 0.65
+        emit_text(mut svg, spec.footer, fx, layout.footer_baseline, layout.footer_size, th.muted, WEIGHT_MEDIUM)
+    }
+
+    svg.push("</svg>")
+    svg
+}
+
+fn load_logo(spec: CardSpec, base_dir: str) -> Option<image.Image> needs { std.sys.Fs } fails { Error } {
+    let .Some(path) = spec.logo else { return .None }
+    if path.len() == 0 { return .None }
+    let full = if path.byte(0) == 47 { path.clone() } else { std.path.join(base_dir, path) }
+    let bytes = try { std.sys.Fs.read(full)? } catch { e => fail io_error(e, "reading logo") }
+    let caps = image_budget()
+    let decoded = try { image.decode(bytes, caps)? } catch { e => fail image_error(e, "decoding logo") }
+    let orient = exif_orientation(bytes)
+    let oriented = apply_orientation(decoded, orient)
+    let max_h = clamp_f64(spec.height.to_f64() * 0.075, 24.0, 72.0)
+    let max_w = spec.width.to_f64() * 0.28
+    let scale_h = max_h / oriented.h.to_f64()
+    let scale_w = max_w / oriented.w.to_f64()
+    let scale = std.f64.min(scale_h, scale_w)
+    let ow = (oriented.w.to_f64() * scale).round().to_u32()
+    let oh = (oriented.h.to_f64() * scale).round().to_u32()
+    if ow < 1 { ow = 1 }
+    if oh < 1 { oh = 1 }
+    if ow == oriented.w && oh == oriented.h { return .Some(oriented) }
+    let resized = try { image.resize(oriented, ow, oh)? } catch { e => fail image_error(e, "resizing logo") }
+    .Some(resized)
+}
+
+fn composite_logo(move card: image.Image, logo: view image.Image, x0: f64, y0: f64) -> image.Image {
+    let w = card.w
+    let h = card.h
+    let pixels = card.pixels
+    let pr = x0.round().to_i64()
+    let pt = y0.round().to_i64()
+    let x0i = if pr < 0 { 0 } else { pr.to_u32() }
+    let y0i = if pt < 0 { 0 } else { pt.to_u32() }
+    for ly in 0..logo.h {
+        let dy = y0i + ly
+        if dy >= h { break }
+        for lx in 0..logo.w {
+            let dx = x0i + lx
+            if dx >= w { break }
+            let si = (ly.to_u64() * logo.w.to_u64() + lx.to_u64()) * 4
+            let sa = logo.pixels[si + 3]
+            if sa == 0 { continue }
+            let di = (dy.to_u64() * w.to_u64() + dx.to_u64()) * 4
+            let src = Rgba { r: logo.pixels[si], g: logo.pixels[si + 1], b: logo.pixels[si + 2], a: sa }
+            let dst = Rgba { r: pixels[di], g: pixels[di + 1], b: pixels[di + 2], a: pixels[di + 3] }
+            let mixed = blend_over(src, dst)
+            pixels[di] = mixed.r
+            pixels[di + 1] = mixed.g
+            pixels[di + 2] = mixed.b
+            pixels[di + 3] = mixed.a
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+pub fn render_card(spec_text: str, base_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let spec = parse_card_spec(spec_text)?
+    // Validate the theme and colors before decoding any logo.
+    let _ = resolve_theme(spec)?
+    let logo = load_logo(spec, base_dir)?
+    let logo_w: f64 = match logo {
+        .Some(img) => img.w.to_f64(),
+        .None => 0.0,
+    }
+    let logo_h: f64 = match logo {
+        .Some(img) => img.h.to_f64(),
+        .None => 0.0,
+    }
+    let layout = compute_layout(spec, logo_w, logo_h)
+    let doc = build_card_svg(spec, logo_w, logo_h)?
+    let doc_bytes = std.bytes.of_str(doc)
+    let surf = try { svg.render(doc_bytes, spec.width, spec.height)? } catch { e => fail svg_error(e, "rendering card") }
+    let card = image.Image {
+        w: surf.width.to_u32(),
+        h: surf.height.to_u32(),
+        pixels: move surf.pixels,
+    }
+    let composed: image.Image = match logo {
+        .Some(img) => composite_logo(card, img, layout.logo_x, layout.logo_y),
+        .None => card,
+    }
+    try { image.png_encode(composed)? } catch { e => fail image_error(e, "encoding card PNG") }
+}

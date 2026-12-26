@@ -1,0 +1,141 @@
+namespace halide
+
+/// Straight (non-premultiplied) sRGB with 8 bits per channel.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8 = 255,
+}
+
+pub fn Rgba.white() -> Rgba { Rgba { r: 255, g: 255, b: 255, a: 255 } }
+pub fn Rgba.black() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 255 } }
+pub fn Rgba.transparent() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 0 } }
+
+pub fn Rgba.rgb(c: Rgba) -> u32 {
+    (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+pub fn Rgba.hex(c: Rgba) -> str {
+    let out = "#"
+    hex_byte(mut out, c.r)
+    hex_byte(mut out, c.g)
+    hex_byte(mut out, c.b)
+    out
+}
+
+pub fn Rgba.rgba_hex(c: Rgba) -> str {
+    let out = c.hex()
+    hex_byte(mut out, c.a)
+    out
+}
+
+pub fn Rgba.with_alpha(c: Rgba, a: u8) -> Rgba {
+    Rgba { a, ..c }
+}
+
+priv fn hex_byte(mut out: str, value: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte((value >> 4).to_u64()) & 127)
+    out.push_byte(digits.byte((value & 15).to_u64()) & 127)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    .None
+}
+
+priv fn parse_hex(text: str) -> Option<Rgba> {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    if n == 3 || n == 4 {
+        let .Some(r) = hex_nibble(bytes[0]) else { return .None }
+        let .Some(g) = hex_nibble(bytes[1]) else { return .None }
+        let .Some(b) = hex_nibble(bytes[2]) else { return .None }
+        let a = if n == 4 {
+            let .Some(nib) = hex_nibble(bytes[3]) else { return .None }
+            (nib << 4) | nib
+        } else { 255 }
+        return .Some(Rgba { r: (r << 4) | r, g: (g << 4) | g, b: (b << 4) | b, a })
+    }
+    if n == 6 || n == 8 {
+        let .Some(r0) = hex_nibble(bytes[0]) else { return .None }
+        let .Some(r1) = hex_nibble(bytes[1]) else { return .None }
+        let .Some(g0) = hex_nibble(bytes[2]) else { return .None }
+        let .Some(g1) = hex_nibble(bytes[3]) else { return .None }
+        let .Some(b0) = hex_nibble(bytes[4]) else { return .None }
+        let .Some(b1) = hex_nibble(bytes[5]) else { return .None }
+        let a = if n == 8 {
+            let .Some(a0) = hex_nibble(bytes[6]) else { return .None }
+            let .Some(a1) = hex_nibble(bytes[7]) else { return .None }
+            (a0 << 4) | a1
+        } else { 255 }
+        return .Some(Rgba {
+            r: (r0 << 4) | r1,
+            g: (g0 << 4) | g1,
+            b: (b0 << 4) | b1,
+            a,
+        })
+    }
+    .None
+}
+
+/// Parse `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` or a small set of CSS names.
+pub fn parse_color(text: str) -> Option<Rgba> {
+    let s = text.trim()
+    if s.len() == 0 { return .None }
+    if s.byte(0) == 35 {
+        return parse_hex(s[1..s.len()])
+    }
+    let lower = ascii_lower(s)
+    match lower {
+        "white" => .Some(Rgba.white()),
+        "black" => .Some(Rgba.black()),
+        "transparent" | "none" => .Some(Rgba.transparent()),
+        "red" => .Some(Rgba { r: 255, g: 0, b: 0, a: 255 }),
+        "green" => .Some(Rgba { r: 0, g: 128, b: 0, a: 255 }),
+        "blue" => .Some(Rgba { r: 0, g: 0, b: 255, a: 255 }),
+        "gray" | "grey" => .Some(Rgba { r: 128, g: 128, b: 128, a: 255 }),
+        "slate" => .Some(Rgba { r: 100, g: 116, b: 139, a: 255 }),
+        "accent" => .Some(Rgba { r: 22, g: 163, b: 74, a: 255 }),
+        _ => .None,
+    }
+}
+
+pub fn parse_color_or(text: str, fallback: Rgba) -> Rgba {
+    parse_color(text) ?? fallback
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let lower: u32 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        out.push_scalar(lower)
+    }
+    out
+}
+
+/// Composite straight `src` over straight `dst` (Porter-Duff source-over).
+pub fn blend_over(src: Rgba, dst: Rgba) -> Rgba {
+    let sa = src.a.to_u64()
+    if sa == 0 { return dst }
+    if sa == 255 { return Rgba { r: src.r, g: src.g, b: src.b, a: 255 } }
+    let da = dst.a.to_u64()
+    let inv = 255 - sa
+    let out_a = (sa * 255 + da * inv + 127) / 255
+    if out_a == 0 { return Rgba.transparent() }
+    let den = 255 * out_a
+    let r = (src.r.to_u64() * sa * 255 + dst.r.to_u64() * da * inv + den / 2) / den
+    let g = (src.g.to_u64() * sa * 255 + dst.g.to_u64() * da * inv + den / 2) / den
+    let b = (src.b.to_u64() * sa * 255 + dst.b.to_u64() * da * inv + den / 2) / den
+    Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: out_a.to_u8() }
+}
+
+/// Mix `fg` over `bg` using `fg_alpha` for the foreground opacity.
+pub fn tint(bg: Rgba, fg: Rgba, fg_alpha: u8) -> Rgba {
+    let layer = Rgba { a: fg_alpha, ..fg }
+    blend_over(layer, bg)
+}

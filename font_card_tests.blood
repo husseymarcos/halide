@@ -1,0 +1,131 @@
+namespace halide
+
+fn card_test_png(w: u32, h: u32, c: Rgba) -> Vec<u8> fails { Error } {
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    let total = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let at = i * 4
+        pixels[at] = c.r
+        pixels[at + 1] = c.g
+        pixels[at + 2] = c.b
+        pixels[at + 3] = c.a
+        i += 1
+    }
+    try { image.png_encode(image.Image { w, h, pixels: move pixels })? } catch { e => fail image_error(e, "test encode") }
+}
+
+test "fmt_fixed formats decimals" {
+    assert fmt_fixed(12.346, 2) == "12.35"
+    assert fmt_fixed(-0.5, 3) == "-0.500"
+    assert fmt_fixed(0.0, 2) == "0.00"
+    assert fmt_fixed(7.0, 0) == "7"
+    assert fmt_fixed(-123.4, 1) == "-123.4"
+}
+
+test "font measures ascii and accents" {
+    assert text_width("Hello", 100.0) > 200.0
+    let plain = glyph_for(101)
+    let acute = glyph_for(233)
+    assert plain.advance == acute.advance
+    assert acute.d.len() > plain.d.len()
+    assert glyph_for(241).d.len() > glyph_for(110).d.len()
+    assert glyph_for(0x20AC).advance > 0.5
+    assert fit_text_size("0123456789", 100.0, 10.0, 300.0) <= 300.0
+    let lines = wrap_text("Estimated monthly savings", 30.0, 180.0)
+    assert lines.len() >= 2
+}
+
+test "card spec parses defaults and rejects bad input" {
+    let spec = parse_card_spec("{\"title\":\"Estimated monthly savings\",\"hero\":\"$ 125.000\",\"delta\":\"-29.8% vs current provider\",\"footer\":\"desglose.online\"}")?
+    assert spec.width == 1200 && spec.height == 630
+    assert spec.theme == "light"
+    assert spec.kpis.len() == 0 && spec.rows.len() == 0
+    let svg = card_svg(spec)?
+    assert svg.starts_with("<svg ")
+    assert svg.contains("width=\"1200\"")
+    assert svg.contains("viewBox=\"0 0 1200 630\"")
+    assert std.text.count(svg, "<path") > 20
+    assert svg.ends_with("</svg>")
+
+    let bad_json = try { let _ = parse_card_spec("{not json")?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert bad_json
+    let bad_theme = parse_card_spec("{\"theme\":\"neon\"}")?
+    let theme_failed = try { let _ = card_svg(bad_theme)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert theme_failed
+    let bad_accent = parse_card_spec("{\"accent\":\"not-a-color\"}")?
+    let accent_failed = try { let _ = card_svg(bad_accent)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert accent_failed
+    let too_big = parse_card_spec("{\"width\":9000,\"height\":9000}")?
+    let size_failed = try { let _ = card_svg(too_big)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert size_failed
+}
+
+test "signed delta tones" {
+    let spec = parse_card_spec("{\"accent\":\"#16a34a\"}")?
+    let th = resolve_theme(spec)?
+    let down = resolve_tone("auto", "-29.8% vs current", th, th.accent)
+    assert down.direction == -1
+    assert down.color == th.negative
+    let up = resolve_tone("auto", "+12%", th, th.accent)
+    assert up.direction == 1
+    assert up.color == th.positive
+    let overridden = resolve_tone("positive", "-29.8%", th, th.accent)
+    assert overridden.color == th.positive && overridden.direction == 1
+    let neutral = resolve_tone("auto", "same", th, th.accent)
+    assert neutral.direction == 0 && neutral.color == th.accent
+}
+
+test "render card to png with logo and sections" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let logo = card_test_png(20, 10, Rgba { r: 10, g: 200, b: 10, a: 255 })?
+        std.sys.Fs.write("/work/logo.png", logo)?
+        let spec = r#"{
+            "width": 640,
+            "height": 360,
+            "brand": "Acme",
+            "logo": "logo.png",
+            "badge": "New",
+            "title": "Estimated monthly savings",
+            "hero": "$ 1.250",
+            "delta": "-29.8% vs current provider",
+            "delta_tone": "positive",
+            "footer": "acme.test",
+            "kpis": [
+                {"label": "Plan", "value": "$ 40"},
+                {"label": "Usage", "value": "$ 12", "delta": "+3%"}
+            ],
+            "rows": [
+                {"label": "Current provider", "value": "$ 99.000"},
+                {"label": "Halide", "value": "$ 70.000", "highlight": true, "note": "estimated"}
+            ]
+        }"#
+        let png = render_card(spec, "/work")?
+        let img = decode_ok(png)?
+        assert img.w == 640 && img.h == 360
+        assert pixel_at(img, 4, 4).a == 255
+        // The logo is scaled to 54x27 and placed at the header's left edge.
+        let lp = pixel_at(img, 60, 40)
+        assert lp.g > 150 && lp.r < 100
+        // Dark theme renders too and keeps an opaque background.
+        let dark = parse_card_spec("{\"width\":320,\"height\":180,\"theme\":\"dark\",\"title\":\"Hi\",\"hero\":\"42\",\"footer\":\"x\"}")?
+        let svg_dark = card_svg(dark)?
+        assert svg_dark.contains("#0b1220")
+        let png_dark = render_card("{\"width\":320,\"height\":180,\"theme\":\"dark\",\"title\":\"Hi\",\"hero\":\"42\",\"footer\":\"x\"}", "/work")?
+        let dark_img = decode_ok(png_dark)?
+        assert pixel_at(dark_img, 2, 2).r < 40
+    }
+}
