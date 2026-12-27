@@ -1,12 +1,5 @@
 <p align="center">
-  <img src="brand/logo.jpg" alt="Halide: a matte obsidian mechanical camera aperture with brushed-silver rim highlights" width="160" />
-</p>
-
-<h1 align="center">Halide</h1>
-
-<p align="center">
-  <strong>Fast image optimization and declarative PNG card rendering, in one tiny binary.</strong><br/>
-  Written in <a href="https://blood-lang.org">Blood</a>
+  <img src="brand/banner.png" alt="Halide: fast image optimization and declarative PNG cards in one tiny native binary" width="1280" />
 </p>
 
 ```sh
