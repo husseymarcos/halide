@@ -1,0 +1,25 @@
+{
+  "width": 1200,
+  "height": 630,
+  "theme": "light",
+  "accent": "#2563eb",
+  "brand": "Desglose",
+  "title": "Desglose mensal detallado",
+  "hero": "$ 98.450",
+  "delta": "-8,2% vs mes anterior",
+  "delta_tone": "positive",
+  "footer": "desglose.example",
+  "kpis": [
+    { "label": "Compute", "value": "$ 61.200" },
+    { "label": "Storage", "value": "$ 12.800", "delta": "-2,0%" },
+    { "label": "Bandwidth", "value": "$ 9.450", "delta": "+0,8%" }
+  ],
+  "rows": [
+    { "label": "Instantànies EC2", "value": "$ 22.000", "note": "estimado" },
+    { "label": "Base de datos", "value": "$ 18.400" },
+    { "label": "Almacenamiento S3", "value": "$ 12.800", "note": "incluye IVA" },
+    { "label": "Red y CDN", "value": "$ 9.450" },
+    { "label": "Otros servicios", "value": "$ 5.600", "tone": "accent" },
+    { "label": "Total", "value": "$ 98.450", "highlight": true }
+  ]
+}

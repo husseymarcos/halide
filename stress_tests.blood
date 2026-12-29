@@ -1,0 +1,1090 @@
+namespace halide
+
+/// Stress and edge-case coverage: corrupt/truncated inputs, extreme
+/// dimensions, alpha, bit depths and color types, color-profile chunks,
+/// Netpbm graymaps, EXIF fuzzing, and dense or degenerate card specs.
+/// Fixtures are generated programmatically (stored-zlib PNG writer, BMP /
+/// GIF / QOI builders) so no binary test files live in git.
+fn stress_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 4294967295
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let k: u64 = 0
+        while k < 8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 3988292384u32
+            } else {
+                crc >>= 1
+            }
+            k += 1
+        }
+        i += 1
+    }
+    crc ^ 4294967295u32
+}
+
+fn stress_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        a = (a + data[i].to_u32()) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    (b << 16) | a
+}
+
+fn stress_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push_byte(((v >> 24) & 255).to_u8())
+    out.push_byte(((v >> 16) & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+fn stress_push_u16_le(mut out: Vec<u8>, v: u64) {
+    out.push_byte((v & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+}
+
+fn stress_push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push_byte((v & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte(((v >> 16) & 255).to_u8())
+    out.push_byte(((v >> 24) & 255).to_u8())
+}
+
+fn stress_zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_byte(0x78)
+    out.push_byte(0x01)
+    let offset: u64 = 0
+    if raw.len() == 0 {
+        out.push_byte(1)
+        stress_push_u16_le(mut out, 0)
+        stress_push_u16_le(mut out, 65535)
+    }
+    while offset < raw.len() {
+        let remaining = raw.len() - offset
+        let block = if remaining > 65535 { 65535 } else { remaining }
+        out.push_byte(if offset + block == raw.len() { 1 } else { 0 })
+        stress_push_u16_le(mut out, block)
+        stress_push_u16_le(mut out, 65535 - block)
+        let i: u64 = 0
+        while i < block {
+            out.push_byte(raw[offset + i])
+            i += 1
+        }
+        offset += block
+    }
+    stress_push_u32_be(mut out, stress_adler32(raw))
+    out
+}
+
+fn stress_png_chunk(kind: str, data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    stress_push_u32_be(mut out, data.len().to_u32())
+    let kind_bytes = std.bytes.of_str(kind)
+    let crc_data = Vec.new<u8>()
+    for b in kind_bytes.view_of() { crc_data.push_byte(b) }
+    for b in data { crc_data.push_byte(b) }
+    for b in kind_bytes.view_of() { out.push_byte(b) }
+    for b in data { out.push_byte(b) }
+    stress_push_u32_be(mut out, stress_crc32(crc_data.view_of()))
+    out
+}
+
+/// Build a PNG with given IHDR fields and raw scanlines (filter bytes
+/// included). `extras` is pre-concatenated chunk bytes inserted after IHDR.
+fn stress_manual_png(w: u32, h: u32, bit_depth: u8, color_type: u8, raw: [u8], extras: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { out.push_byte(b) }
+    let ihdr = Vec.new<u8>()
+    stress_push_u32_be(mut ihdr, w)
+    stress_push_u32_be(mut ihdr, h)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let ihdr_chunk = stress_png_chunk("IHDR", ihdr.view_of())
+    for b in ihdr_chunk.view_of() { out.push_byte(b) }
+    for b in extras.view_of() { out.push_byte(b) }
+    let idat = stress_zlib_stored(raw)
+    let idat_chunk = stress_png_chunk("IDAT", idat.view_of())
+    for b in idat_chunk.view_of() { out.push_byte(b) }
+    let iend = stress_png_chunk("IEND", Vec.new<u8>().view_of())
+    for b in iend.view_of() { out.push_byte(b) }
+    out
+}
+
+fn stress_be16(mut out: Vec<u8>, v: u32) {
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+fn stress_contains_bytes(haystack: [u8], needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > haystack.len() { return false }
+    let i: u64 = 0
+    while i + n.len() <= haystack.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < n.len() {
+            if haystack[i + j] != n[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+fn stress_plan(size: Option<Size>, mode: ResizeMode, background: Rgba) -> FitPlan {
+    FitPlan {
+        size,
+        max_edge: .None,
+        mode,
+        background,
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+}
+
+fn stress_process_input_error(bytes: [u8], plan: FitPlan) -> bool {
+    try { let _ = process_image(bytes, plan)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+}
+
+fn stress_info_input_error(bytes: [u8]) -> bool {
+    try { let _ = image_info(bytes)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+}
+
+fn stress_card_input_error(spec: CardSpec) -> bool {
+    try { let _ = card_svg(spec)?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+}
+
+fn stress_bmp24(w: u32, h: u32, rgb_top_down: [u8]) -> Vec<u8> {
+    let row_size = ((w.to_u64() * 3 + 3) / 4) * 4
+    let image_size = row_size * h.to_u64()
+    let out = Vec.new<u8>()
+    out.push_byte(66)
+    out.push_byte(77)
+    stress_push_u32_le(mut out, 54 + image_size)
+    stress_push_u16_le(mut out, 0)
+    stress_push_u16_le(mut out, 0)
+    stress_push_u32_le(mut out, 54)
+    stress_push_u32_le(mut out, 40)
+    stress_push_u32_le(mut out, w.to_u64())
+    stress_push_u32_le(mut out, h.to_u64())
+    stress_push_u16_le(mut out, 1)
+    stress_push_u16_le(mut out, 24)
+    stress_push_u32_le(mut out, 0)
+    stress_push_u32_le(mut out, image_size)
+    stress_push_u32_le(mut out, 2835)
+    stress_push_u32_le(mut out, 2835)
+    stress_push_u32_le(mut out, 0)
+    stress_push_u32_le(mut out, 0)
+    let row: u64 = 0
+    while row < h.to_u64() {
+        let src_row = h.to_u64() - 1 - row
+        let x: u64 = 0
+        while x < w.to_u64() {
+            let at = (src_row * w.to_u64() + x) * 3
+            out.push_byte(rgb_top_down[at + 2])
+            out.push_byte(rgb_top_down[at + 1])
+            out.push_byte(rgb_top_down[at])
+            x += 1
+        }
+        let pad = row_size - w.to_u64() * 3
+        let p: u64 = 0
+        while p < pad {
+            out.push_byte(0)
+            p += 1
+        }
+        row += 1
+    }
+    out
+}
+
+fn stress_gif(w: u32, h: u32, indices: [u8], transparent: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str("GIF89a") { out.push_byte(b) }
+    stress_push_u16_le(mut out, w.to_u64())
+    stress_push_u16_le(mut out, h.to_u64())
+    out.push_byte(0xF1)
+    out.push_byte(0)
+    out.push_byte(0)
+    for b in [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255] { out.push_byte(b) }
+    if transparent {
+        for b in [0x21u8, 0xF9, 4, 1, 0, 0, 0, 0] { out.push_byte(b) }
+    }
+    out.push_byte(44)
+    stress_push_u16_le(mut out, 0)
+    stress_push_u16_le(mut out, 0)
+    stress_push_u16_le(mut out, w.to_u64())
+    stress_push_u16_le(mut out, h.to_u64())
+    out.push_byte(0)
+    out.push_byte(2)
+    // LZW with a clear code before every literal keeps codes at 3 bits.
+    let bits = Vec.new<u8>()
+    for idx in indices {
+        stress_emit3(mut bits, 4)
+        stress_emit3(mut bits, idx)
+    }
+    stress_emit3(mut bits, 5)
+    let packed = Vec.new<u8>()
+    let at: u64 = 0
+    while at < bits.len() {
+        let byte: u8 = 0
+        let j: u32 = 0
+        while j < 8 && at + j.to_u64() < bits.len() {
+            if bits[at + j.to_u64()] == 1 { byte = byte | ((1u32 << j).to_u8()) }
+            j += 1
+        }
+        packed.push_byte(byte)
+        at += 8
+    }
+    let start: u64 = 0
+    while start < packed.len() {
+        let take = if packed.len() - start > 255 { 255 } else { packed.len() - start }
+        out.push_byte(take.to_u8())
+        let i: u64 = 0
+        while i < take {
+            out.push_byte(packed[start + i])
+            i += 1
+        }
+        start += take
+    }
+    out.push_byte(0)
+    out.push_byte(59)
+    out
+}
+
+fn stress_emit3(mut bits: Vec<u8>, code: u8) {
+    let i: u32 = 0
+    while i < 3 {
+        bits.push_byte(((code.to_u32() >> i) & 1).to_u8())
+        i += 1
+    }
+}
+
+fn stress_qoi(w: u32, h: u32, rgb: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str("qoif") { out.push_byte(b) }
+    stress_push_u32_be(mut out, w)
+    stress_push_u32_be(mut out, h)
+    out.push_byte(4)
+    out.push_byte(0)
+    let total = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        out.push_byte(0xFE)
+        out.push_byte(rgb[i * 3])
+        out.push_byte(rgb[i * 3 + 1])
+        out.push_byte(rgb[i * 3 + 2])
+        i += 1
+    }
+    let e: u64 = 0
+    while e < 7 {
+        out.push_byte(0)
+        e += 1
+    }
+    out.push_byte(1)
+    out
+}
+
+fn stress_pgm_bytes(header: str, samples: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(header) { out.push_byte(b) }
+    for b in samples { out.push_byte(b) }
+    out
+}
+
+fn stress_jpeg_exif(orientation: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in [0xFFu8, 0xD8, 0xFF, 0xE1, 0x00, 0x22] { out.push_byte(b) }
+    for b in std.bytes.of_str("Exif") { out.push_byte(b) }
+    out.push_byte(0)
+    out.push_byte(0)
+    for b in [0x49u8, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+              0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00] { out.push_byte(b) }
+    out.push_byte(orientation)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    for b in [0x00u8, 0x00, 0x00, 0x00] { out.push_byte(b) }
+    out.push_byte(0xFF)
+    out.push_byte(0xD9)
+    out
+}
+
+fn stress_lcg_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn stress_find_sub(bytes: [u8], from: u64, needle: str) -> Option<u64> {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || from > bytes.len() { return .None }
+    let i: u64 = from
+    while i + n.len() <= bytes.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < n.len() {
+            if bytes[i + j] != n[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn stress_parse_svg_number(bytes: [u8], at_in: u64) -> (f64, u64) {
+    let at = at_in
+    let negative = false
+    if at < bytes.len() && bytes[at] == 45 {
+        negative = true
+        at += 1
+    }
+    let whole: f64 = 0.0
+    while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+        whole = whole * 10.0 + (bytes[at] - 48).to_f64()
+        at += 1
+    }
+    if at < bytes.len() && bytes[at] == 46 {
+        at += 1
+        let scale: f64 = 0.1
+        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            whole += (bytes[at] - 48).to_f64() * scale
+            scale /= 10.0
+            at += 1
+        }
+    }
+    (if negative { -whole } else { whole }, at)
+}
+
+fn stress_attr_number(bytes: [u8], from: u64, name: str) -> (f64, u64) {
+    let needle = "${name}=\""
+    let found = stress_find_sub(bytes, from, needle)
+    match found {
+        .Some(at) => stress_parse_svg_number(bytes, at + needle.len()),
+        .None => (0.0, from),
+    }
+}
+
+/// Every emitted `<rect>` (background, badges, KPI boxes, rows, footer)
+/// must lie inside the canvas. The decorative ellipse intentionally
+/// bleeds off the top-right corner and is not a rect.
+fn stress_rects_within(svg: str, w: f64, h: f64) -> bool {
+    let bytes = std.bytes.of_str(svg)
+    let pos: u64 = 0
+    let rects: u64 = 0
+    let ok = true
+    let done = false
+    while !done {
+        let found = stress_find_sub(bytes.view_of(), pos, "<rect")
+        match found {
+            .Some(at) => {
+                let (x, after_x) = stress_attr_number(bytes.view_of(), at, "x")
+                let (y, after_y) = stress_attr_number(bytes.view_of(), after_x, "y")
+                let (rw, after_w) = stress_attr_number(bytes.view_of(), after_y, "width")
+                let (rh, after_h) = stress_attr_number(bytes.view_of(), after_w, "height")
+                if x < -0.01 || y < -0.01 || rw < 0.0 || rh < 0.0 || x + rw > w + 0.01 || y + rh > h + 0.01 {
+                    ok = false
+                }
+                rects += 1
+                pos = after_h
+            },
+            .None => { done = true },
+        }
+    }
+    ok && rects >= 1
+}
+
+test "stress corrupt and truncated inputs fail cleanly" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let valid = solid_png(4, 4, rgb(255, 0, 0))?
+    assert stress_process_input_error(Vec.new<u8>().view_of(), plan)
+    assert stress_process_input_error(std.bytes.of_str("hello world, not an image").view_of(), plan)
+    assert stress_process_input_error(valid[0..8], plan)
+    assert stress_process_input_error(valid[0..33], plan)
+    assert stress_process_input_error(valid[0..valid.len() / 2], plan)
+    assert stress_process_input_error(valid[0..valid.len() - 12], plan)
+    let bad_crc = valid.clone()
+    bad_crc[29] = bad_crc[29] ^ 255
+    assert stress_process_input_error(bad_crc.view_of(), plan)
+    let bomb_raw: Vec<u8> = [0, 0, 0, 0]
+    let bomb = stress_manual_png(100000, 100000, 8, 2, bomb_raw.view_of(), Vec.new<u8>())
+    assert stress_process_input_error(bomb.view_of(), plan)
+    assert stress_info_input_error(bomb.view_of())
+    let zero_w = stress_manual_png(0, 10, 8, 2, Vec.new<u8>().view_of(), Vec.new<u8>())
+    assert stress_process_input_error(zero_w.view_of(), plan)
+    let lie = Vec.new<u8>()
+    for b in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { lie.push_byte(b) }
+    let ihdr = stress_png_chunk("IHDR", [0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0])
+    for b in ihdr.view_of() { lie.push_byte(b) }
+    for b in [0x7Fu8, 0xFF, 0xFF, 0xFF, 0x74, 0x45, 0x58, 0x74, 1, 2, 3] { lie.push_byte(b) }
+    assert stress_process_input_error(lie.view_of(), plan)
+}
+
+test "stress truncation sweep never traps" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let png = solid_png(8, 8, rgb(10, 200, 30))?
+    let img = image.Image { w: 8, h: 8, pixels: Vec.filled(8u64 * 8 * 4, 7u8) }
+    let jpg = try { image.jpeg_encode_420(img, 82)? } catch { e => fail image_error(e, "encode jpeg") }
+    let webp = try { image.webp_encode(image.Image { w: 8, h: 8, pixels: Vec.filled(8u64 * 8 * 4, 9u8) })? } catch { e => fail image_error(e, "encode webp") }
+    let fixtures: Vec<Vec<u8>> = []
+    fixtures.push(png)
+    fixtures.push(jpg)
+    fixtures.push(webp)
+    for fixture in fixtures {
+        let n: u64 = 0
+        while n <= fixture.len() {
+            let prefix = fixture[0..n]
+            let orient = exif_orientation(prefix)
+            assert orient >= 1 && orient <= 8
+            let outcome: u64 = try { let _ = process_image(prefix, plan)?; 0 } catch {
+                Error.Input { .. } => 1,
+                Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => 2,
+            }
+            assert outcome == 0 || outcome == 1
+            n += 1
+        }
+    }
+}
+
+fn stress_mutation_sweep(fixture: [u8], state_in: u64) {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let state = state_in
+    let trial: u64 = 0
+    while trial < 120 {
+        let mutated = Vec.new<u8>()
+        for b in fixture { mutated.push_byte(b) }
+        state = stress_lcg_next(state)
+        let flips = 1 + state % 4
+        let f: u64 = 0
+        while f < flips {
+            state = stress_lcg_next(state)
+            let at = state % mutated.len()
+            state = stress_lcg_next(state)
+            mutated[at] = (state % 256).to_u8()
+            f += 1
+        }
+        let orient = exif_orientation(mutated.view_of())
+        assert orient >= 1 && orient <= 8
+        let outcome: u64 = try { let _ = process_image(mutated.view_of(), plan)?; 0 } catch {
+            Error.Input { .. } => 1,
+            Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => 2,
+        }
+        assert outcome == 0 || outcome == 1
+        trial += 1
+    }
+}
+
+test "stress header mutation sweep never traps" {
+    let png = solid_png(16, 16, rgb(1, 2, 3))?
+    let jpg = try { image.jpeg_encode_420(image.Image { w: 16, h: 16, pixels: Vec.filled(16u64 * 16 * 4, 42u8) }, 82)? } catch { e => fail image_error(e, "encode jpeg") }
+    stress_mutation_sweep(png.view_of(), 123456789)
+    stress_mutation_sweep(jpg.view_of(), 987654321)
+}
+
+test "stress extreme dimensions and aspect ratios" {
+    let contain = stress_plan(.Some(Size { w: 100, h: 100 }), .Contain, Rgba.white())
+    let crop = stress_plan(.Some(Size { w: 100, h: 100 }), .Crop, Rgba.white())
+    let pad_white = stress_plan(.Some(Size { w: 100, h: 100 }), .Pad, Rgba.white())
+    let pad_clear = stress_plan(.Some(Size { w: 100, h: 100 }), .Pad, Rgba.transparent())
+    let wide = solid_png(1000, 1, rgb(255, 0, 0))?
+    let tall = solid_png(1, 1000, rgb(0, 0, 255))?
+    let one = solid_png(1, 1, rgb(9, 99, 199))?
+    let out_wide = process_image(wide.view_of(), contain)?
+    assert out_wide.width == 100 && out_wide.height == 1
+    let out_tall = process_image(tall.view_of(), contain)?
+    assert out_tall.width == 1 && out_tall.height == 100
+    assert process_image(wide.view_of(), crop)?.width == 100
+    let cropped = decode_ok(process_image(wide.view_of(), crop)?.bytes)?
+    assert cropped.w == 100 && cropped.h == 100
+    let padded = decode_ok(process_image(wide.view_of(), pad_white)?.bytes)?
+    assert padded.w == 100 && padded.h == 100
+    assert pixel_at(padded, 0, 0) == Rgba.white()
+    assert pixel_at(padded, 50, 49) == rgb(255, 0, 0)
+    let padded_clear = decode_ok(process_image(wide.view_of(), pad_clear)?.bytes)?
+    assert pixel_at(padded_clear, 0, 0).a == 0
+    assert pixel_at(padded_clear, 50, 49) == rgb(255, 0, 0)
+    let no_upscale = stress_plan(.Some(Size { w: 2000, h: 2000 }), .Contain, Rgba.white())
+    let kept = process_image(wide.view_of(), no_upscale)?
+    assert kept.width == 1000 && kept.height == 1
+    let crop_up = stress_plan(.Some(Size { w: 40, h: 30 }), .Crop, Rgba.white())
+    let grown = process_image(one.view_of(), crop_up)?
+    assert grown.width == 40 && grown.height == 30
+    let pad_huge = stress_plan(.Some(Size { w: 8192, h: 8192 }), .Pad, Rgba.white())
+    assert stress_process_input_error(one.view_of(), pad_huge)
+}
+
+test "stress png bit depths and color types" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    // 16-bit RGB: decoder keeps the high byte (0xFF00 -> 255, 0x00FF -> 0).
+    let raw16 = Vec.new<u8>()
+    raw16.push_byte(0)
+    for v in [0xFFFFu32, 0, 0, 0x8080, 0x8080, 0x8080, 0x1234, 0x8000, 0xFF00, 0x00FF, 0xFFFF, 0x8080] {
+        stress_be16(mut raw16, v)
+    }
+    let rgb16 = stress_manual_png(4, 1, 16, 2, raw16.view_of(), Vec.new<u8>())
+    let img16 = decode_ok(process_image(rgb16.view_of(), plan)?.bytes)?
+    assert pixel_at(img16, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(img16, 1, 0) == rgb(128, 128, 128)
+    assert pixel_at(img16, 2, 0) == rgb(0x12, 0x80, 0xFF)
+    assert pixel_at(img16, 3, 0) == rgb(0, 255, 128)
+    // 16-bit RGBA alpha keeps its high byte too.
+    let raw16a = Vec.new<u8>()
+    raw16a.push_byte(0)
+    for v in [0xFFFFu32, 0, 0, 0x8000, 0, 0xFFFF, 0, 0xFFFF] { stress_be16(mut raw16a, v) }
+    let rgba16 = stress_manual_png(2, 1, 16, 6, raw16a.view_of(), Vec.new<u8>())
+    let imga16 = decode_ok(process_image(rgba16.view_of(), plan)?.bytes)?
+    assert pixel_at(imga16, 0, 0) == Rgba { r: 255, g: 0, b: 0, a: 128 }
+    assert pixel_at(imga16, 1, 0) == rgb(0, 255, 0)
+    // 16-bit grayscale.
+    let rawg16 = Vec.new<u8>()
+    rawg16.push_byte(0)
+    stress_be16(mut rawg16, 0x8000)
+    stress_be16(mut rawg16, 0xFFFF)
+    let gray16 = stress_manual_png(2, 1, 16, 0, rawg16.view_of(), Vec.new<u8>())
+    let imgg16 = decode_ok(process_image(gray16.view_of(), plan)?.bytes)?
+    assert pixel_at(imgg16, 0, 0) == rgb(128, 128, 128)
+    assert pixel_at(imgg16, 1, 0) == rgb(255, 255, 255)
+    // Sub-byte grayscale scales by bit replication.
+    let gray1 = stress_manual_png(8, 1, 1, 0, [0, 0b10110010], Vec.new<u8>())
+    let img1 = decode_ok(process_image(gray1.view_of(), plan)?.bytes)?
+    assert pixel_at(img1, 0, 0) == rgb(255, 255, 255)
+    assert pixel_at(img1, 1, 0) == rgb(0, 0, 0)
+    assert pixel_at(img1, 3, 0) == rgb(255, 255, 255)
+    assert pixel_at(img1, 6, 0) == rgb(255, 255, 255)
+    assert pixel_at(img1, 7, 0) == rgb(0, 0, 0)
+    let gray2 = stress_manual_png(4, 1, 2, 0, [0, 0b00011011], Vec.new<u8>())
+    let img2 = decode_ok(process_image(gray2.view_of(), plan)?.bytes)?
+    assert pixel_at(img2, 1, 0) == rgb(85, 85, 85)
+    assert pixel_at(img2, 2, 0) == rgb(170, 170, 170)
+    assert pixel_at(img2, 3, 0) == rgb(255, 255, 255)
+    let gray4 = stress_manual_png(4, 1, 4, 0, [0, 0x01, 0x2F], Vec.new<u8>())
+    let img4 = decode_ok(process_image(gray4.view_of(), plan)?.bytes)?
+    assert pixel_at(img4, 1, 0) == rgb(17, 17, 17)
+    assert pixel_at(img4, 2, 0) == rgb(34, 34, 34)
+    assert pixel_at(img4, 3, 0) == rgb(255, 255, 255)
+    // Palette with tRNS: per-index alpha.
+    let extras = Vec.new<u8>()
+    let plte = stress_png_chunk("PLTE", [255u8, 0, 0, 0, 255, 0, 0, 0, 255])
+    for b in plte.view_of() { extras.push_byte(b) }
+    let trns = stress_png_chunk("tRNS", [255u8, 128, 0])
+    for b in trns.view_of() { extras.push_byte(b) }
+    let pal = stress_manual_png(3, 1, 8, 3, [0, 0, 1, 2], extras)
+    let imgp = decode_ok(process_image(pal.view_of(), plan)?.bytes)?
+    assert pixel_at(imgp, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(imgp, 1, 0) == Rgba { r: 0, g: 255, b: 0, a: 128 }
+    assert pixel_at(imgp, 2, 0) == Rgba { r: 0, g: 0, b: 255, a: 0 }
+    // Grayscale+alpha.
+    let la = stress_manual_png(2, 1, 8, 4, [0, 200, 128, 50, 255], Vec.new<u8>())
+    let imgla = decode_ok(process_image(la.view_of(), plan)?.bytes)?
+    assert pixel_at(imgla, 0, 0) == Rgba { r: 200, g: 200, b: 200, a: 128 }
+    assert pixel_at(imgla, 1, 0) == rgb(50, 50, 50)
+}
+
+test "stress interlaced adam7 png" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let raw = Vec.new<u8>()
+    let pass: u64 = 0
+    while pass < 7 {
+        let x0: u32 = match pass { 0 => 0, 1 => 4, 2 => 0, 3 => 2, 4 => 0, 5 => 1, _ => 0 }
+        let y0: u32 = match pass { 0 => 0, 1 => 0, 2 => 4, 3 => 0, 4 => 2, 5 => 0, _ => 1 }
+        let dx: u32 = match pass { 0 => 8, 1 => 8, 2 => 4, 3 => 4, 4 => 2, 5 => 2, _ => 1 }
+        let dy: u32 = match pass { 0 => 8, 1 => 8, 2 => 8, 3 => 4, 4 => 4, 5 => 2, _ => 2 }
+        let y = y0
+        while y < 16 {
+            raw.push_byte(0)
+            let x = x0
+            while x < 16 {
+                raw.push_byte((x * 16).to_u8())
+                raw.push_byte((y * 16).to_u8())
+                raw.push_byte(128)
+                x += dx
+            }
+            y += dy
+        }
+        pass += 1
+    }
+    // stress_manual_png writes interlace=0; patch the IHDR interlace byte
+    // (offset 8 sig + 8 len/kind + 13 data -> byte 28) and fix its CRC.
+    let png = stress_manual_png(16, 16, 8, 2, raw.view_of(), Vec.new<u8>())
+    png[28] = 1
+    let crc = stress_crc32(png[12..29])
+    png[29] = ((crc >> 24) & 255).to_u8()
+    png[30] = ((crc >> 16) & 255).to_u8()
+    png[31] = ((crc >> 8) & 255).to_u8()
+    png[32] = (crc & 255).to_u8()
+    let img = decode_ok(process_image(png.view_of(), plan)?.bytes)?
+    assert img.w == 16 && img.h == 16
+    assert pixel_at(img, 0, 0) == rgb(0, 0, 128)
+    assert pixel_at(img, 5, 3) == rgb(80, 48, 128)
+    assert pixel_at(img, 8, 8) == rgb(128, 128, 128)
+    assert pixel_at(img, 15, 15) == rgb(240, 240, 128)
+}
+
+test "stress alpha handling across formats" {
+    let clear_red = solid_png(32, 32, Rgba { r: 255, g: 0, b: 0, a: 0 })?
+    let semi_red = solid_png(32, 32, Rgba { r: 255, g: 0, b: 0, a: 128 })?
+    let to_jpeg_white = convert_image(clear_red.view_of(), .Some(.Jpeg), 90, Rgba.white(), .None, true)?
+    let flat = decode_ok(to_jpeg_white.bytes)?
+    let center = pixel_at(flat, 16, 16)
+    assert center.r > 248 && center.g > 248 && center.b > 248
+    let matte = Rgba { r: 17, g: 34, b: 51, a: 255 }
+    let to_jpeg_matte = convert_image(clear_red.view_of(), .Some(.Jpeg), 90, matte, .None, true)?
+    let flat_matte = decode_ok(to_jpeg_matte.bytes)?
+    let mc = pixel_at(flat_matte, 16, 16)
+    assert mc.r >= 14 && mc.r <= 20 && mc.g >= 31 && mc.g <= 37 && mc.b >= 48 && mc.b <= 54
+    let semi_flat = decode_ok(convert_image(semi_red.view_of(), .Some(.Jpeg), 90, Rgba.white(), .None, true)?.bytes)?
+    let sc = pixel_at(semi_flat, 16, 16)
+    assert sc.r > 240 && sc.g >= 100 && sc.g <= 155 && sc.b >= 100 && sc.b <= 155
+    let to_webp = convert_image(clear_red.view_of(), .Some(.Webp), 82, Rgba.white(), .None, true)?
+    let webp_img = decode_ok(to_webp.bytes)?
+    assert pixel_at(webp_img, 4, 4) == Rgba { r: 255, g: 0, b: 0, a: 0 }
+    let semi_webp = convert_image(semi_red.view_of(), .Some(.Webp), 82, Rgba.white(), .None, true)?
+    let semi_webp_img = decode_ok(semi_webp.bytes)?
+    assert pixel_at(semi_webp_img, 4, 4) == Rgba { r: 255, g: 0, b: 0, a: 128 }
+    // Dominant color ignores transparent pixels when any opaque pixel
+    // exists; a fully transparent image falls back to the plain average.
+    let mixed_raw: Vec<u8> = [0, 255, 0, 0, 128, 0, 0, 255, 255]
+    let mixed = stress_manual_png(2, 1, 8, 6, mixed_raw.view_of(), Vec.new<u8>())
+    let mixed_img = decode_ok(mixed)?
+    assert dominant_color(mixed_img) == rgb(0, 0, 255)
+    let info_clear = image_info(clear_red.view_of())?
+    assert info_clear.has_alpha
+    assert info_clear.dominant_color == "#ff0000"
+}
+
+test "stress color profile chunks are stripped" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let extras = Vec.new<u8>()
+    let gama_data = Vec.new<u8>()
+    stress_push_u32_be(mut gama_data, 45455)
+    for chunk in [stress_png_chunk("gAMA", gama_data.view_of())] {
+        for b in chunk.view_of() { extras.push_byte(b) }
+    }
+    let chrm_data = Vec.new<u8>()
+    for v in [31270u32, 32900, 64000, 33000, 30000, 6000, 15000, 6000] {
+        stress_push_u32_be(mut chrm_data, v)
+    }
+    let chrm = stress_png_chunk("cHRM", chrm_data.view_of())
+    for b in chrm.view_of() { extras.push_byte(b) }
+    let srgb = stress_png_chunk("sRGB", [0u8])
+    for b in srgb.view_of() { extras.push_byte(b) }
+    let iccp_data = Vec.new<u8>()
+    for b in std.bytes.of_str("FakeProfile") { iccp_data.push_byte(b) }
+    iccp_data.push_byte(0)
+    iccp_data.push_byte(0)
+    let fake = stress_zlib_stored(std.bytes.of_str("FAKE ICC PROFILE DATA FAKE ICC PROFILE DATA").view_of())
+    for b in fake.view_of() { iccp_data.push_byte(b) }
+    let iccp = stress_png_chunk("iCCP", iccp_data.view_of())
+    for b in iccp.view_of() { extras.push_byte(b) }
+    let text_data = Vec.new<u8>()
+    for b in std.bytes.of_str("Comment") { text_data.push_byte(b) }
+    text_data.push_byte(0)
+    for b in std.bytes.of_str("hello") { text_data.push_byte(b) }
+    let text_chunk = stress_png_chunk("tEXt", text_data.view_of())
+    for b in text_chunk.view_of() { extras.push_byte(b) }
+    let raw: Vec<u8> = [0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255]
+    let png = stress_manual_png(2, 2, 8, 2, raw.view_of(), extras)
+    let out = process_image(png.view_of(), plan)?
+    assert !stress_contains_bytes(out.bytes.view_of(), "gAMA")
+    assert !stress_contains_bytes(out.bytes.view_of(), "cHRM")
+    assert !stress_contains_bytes(out.bytes.view_of(), "sRGB")
+    assert !stress_contains_bytes(out.bytes.view_of(), "iCCP")
+    assert !stress_contains_bytes(out.bytes.view_of(), "tEXt")
+    let img = decode_ok(out.bytes)?
+    assert pixel_at(img, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(img, 1, 0) == rgb(0, 255, 0)
+    assert pixel_at(img, 0, 1) == rgb(0, 0, 255)
+    assert pixel_at(img, 1, 1) == rgb(255, 255, 255)
+}
+
+test "stress pgm graymap inputs" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    let p5 = stress_pgm_bytes("P5\n3 1\n255\n", [0u8, 128, 255])
+    let img5 = decode_ok(process_image(p5.view_of(), plan)?.bytes)?
+    assert pixel_at(img5, 0, 0) == rgb(0, 0, 0)
+    assert pixel_at(img5, 1, 0) == rgb(128, 128, 128)
+    assert pixel_at(img5, 2, 0) == rgb(255, 255, 255)
+    let info5 = image_info(p5.view_of())?
+    assert info5.format == "ppm"
+    assert info5.bytes == p5.len()
+    assert info5.width == 3 && info5.height == 1
+    // 16-bit samples scale like PPM samples (32768/65535 -> 128).
+    let raw16 = Vec.new<u8>()
+    stress_be16(mut raw16, 32768)
+    stress_be16(mut raw16, 65535)
+    let p5_16 = stress_pgm_bytes("P5\n2 1\n65535\n", raw16.view_of())
+    let img5_16 = decode_ok(process_image(p5_16.view_of(), plan)?.bytes)?
+    assert pixel_at(img5_16, 0, 0) == rgb(128, 128, 128)
+    assert pixel_at(img5_16, 1, 0) == rgb(255, 255, 255)
+    // Sub-255 maxval scales with round-half-to-even (50/100 -> 128).
+    let p5_small = stress_pgm_bytes("P5\n1 1\n100\n", [50u8])
+    let img_small = decode_ok(process_image(p5_small.view_of(), plan)?.bytes)?
+    assert pixel_at(img_small, 0, 0) == rgb(128, 128, 128)
+    // Comments in the header, including one attached to maxval.
+    let p5_comment = stress_pgm_bytes("P5\n# a comment\n2 1\n255# trailing\n", [10u8, 200])
+    let img_comment = decode_ok(process_image(p5_comment.view_of(), plan)?.bytes)?
+    assert pixel_at(img_comment, 0, 0) == rgb(10, 10, 10)
+    assert pixel_at(img_comment, 1, 0) == rgb(200, 200, 200)
+    // Ascii graymap with a comment.
+    let p2 = std.bytes.of_str("P2\n# gray\n3 1\n255\n0 128 255\n")
+    let img2 = decode_ok(process_image(p2.view_of(), plan)?.bytes)?
+    assert pixel_at(img2, 1, 0) == rgb(128, 128, 128)
+    assert pixel_at(img2, 2, 0) == rgb(255, 255, 255)
+    // Malformed graymaps are clean input errors, never traps or huge allocs.
+    let trunc = stress_pgm_bytes("P5\n4 4\n255\n", [1u8, 2, 3])
+    assert stress_process_input_error(trunc.view_of(), plan)
+    let zero_max = stress_pgm_bytes("P5\n1 1\n0\n", [0u8])
+    assert stress_process_input_error(zero_max.view_of(), plan)
+    let big_max = stress_pgm_bytes("P5\n1 1\n70000\n", [0u8, 0])
+    assert stress_process_input_error(big_max.view_of(), plan)
+    let over = stress_pgm_bytes("P5\n1 1\n100\n", [200u8])
+    assert stress_process_input_error(over.view_of(), plan)
+    let bomb = stress_pgm_bytes("P5\n100000 100000\n255\n", [0u8])
+    assert stress_process_input_error(bomb.view_of(), plan)
+    let short_ascii = std.bytes.of_str("P2\n2 2\n255\n10 20 30\n")
+    assert stress_process_input_error(short_ascii.view_of(), plan)
+    let no_dims = stress_pgm_bytes("P5\n", [1u8])
+    assert stress_process_input_error(no_dims.view_of(), plan)
+    // The P6 path is untouched by graymap expansion.
+    let p6 = stress_pgm_bytes("P6\n2 1\n255\n", [255u8, 0, 0, 0, 255, 0])
+    let img6 = decode_ok(process_image(p6.view_of(), plan)?.bytes)?
+    assert pixel_at(img6, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(img6, 1, 0) == rgb(0, 255, 0)
+    assert expand_gray_ppm(p6.view_of())? is .None
+    assert expand_gray_ppm(p5.view_of())? is .Some(_)
+}
+
+test "stress programmatic format round trips" {
+    let plan = stress_plan(.None, .None, Rgba.white())
+    // BMP 24-bit bottom-up rows.
+    let bmp_rgb: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    let bmp = stress_bmp24(2, 2, bmp_rgb.view_of())
+    let bmp_img = decode_ok(process_image(bmp.view_of(), plan)?.bytes)?
+    assert pixel_at(bmp_img, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(bmp_img, 1, 0) == rgb(0, 255, 0)
+    assert pixel_at(bmp_img, 0, 1) == rgb(0, 0, 255)
+    assert pixel_at(bmp_img, 1, 1) == rgb(255, 255, 255)
+    assert image_info(bmp.view_of())?.format == "bmp"
+    assert stress_process_input_error(bmp[0..40], plan)
+    // QOI with OP_RGB chunks.
+    let qoi_rgb: Vec<u8> = [255, 0, 0, 0, 255, 0]
+    let qoi = stress_qoi(2, 1, qoi_rgb.view_of())
+    let qoi_img = decode_ok(process_image(qoi.view_of(), plan)?.bytes)?
+    assert pixel_at(qoi_img, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(qoi_img, 1, 0) == rgb(0, 255, 0)
+    assert image_info(qoi.view_of())?.format == "qoi"
+    assert stress_process_input_error(qoi[0..10], plan)
+    // GIF through the clear-code LZW path.
+    let gif_idx: Vec<u8> = [0, 1, 2, 3]
+    let gif = stress_gif(2, 2, gif_idx.view_of(), false)
+    let gif_img = decode_ok(process_image(gif.view_of(), plan)?.bytes)?
+    assert pixel_at(gif_img, 0, 0) == rgb(255, 0, 0)
+    assert pixel_at(gif_img, 1, 0) == rgb(0, 255, 0)
+    assert pixel_at(gif_img, 0, 1) == rgb(0, 0, 255)
+    assert pixel_at(gif_img, 1, 1) == rgb(255, 255, 255)
+    assert image_info(gif.view_of())?.format == "gif"
+    assert stress_process_input_error(gif[0..20], plan)
+    // Transparent GIF: index 0 is fully transparent.
+    let gif2_idx: Vec<u8> = [0, 1]
+    let gif_clear = stress_gif(2, 1, gif2_idx.view_of(), true)
+    let gif_clear_img = decode_ok(process_image(gif_clear.view_of(), plan)?.bytes)?
+    assert pixel_at(gif_clear_img, 0, 0) == Rgba { r: 255, g: 0, b: 0, a: 0 }
+    assert pixel_at(gif_clear_img, 1, 0) == rgb(0, 255, 0)
+    assert image_info(gif_clear.view_of())?.has_alpha
+    // Ascii and binary PPM variants the decoder accepts directly.
+    let ppm_ascii = std.bytes.of_str("P3\n2 1\n255\n255 0 0 0 255 0\n")
+    let ppm_img = decode_ok(process_image(ppm_ascii.view_of(), plan)?.bytes)?
+    assert pixel_at(ppm_img, 0, 0) == rgb(255, 0, 0)
+    assert image_info(ppm_ascii.view_of())?.format == "ppm"
+}
+
+test "stress info edge cases" {
+    let one_info = image_info(solid_png(1, 1, rgb(1, 2, 3))?.view_of())?
+    assert one_info.aspect == 1.0
+    assert one_info.aspect_ratio == "1:1"
+    let wide_info = image_info(solid_png(1000, 1, rgb(255, 0, 0))?.view_of())?
+    assert wide_info.aspect == 1000.0
+    assert wide_info.aspect_ratio == "1000:1"
+    let tall_info = image_info(solid_png(1, 1000, rgb(0, 0, 255))?.view_of())?
+    assert tall_info.aspect == 0.001
+    assert tall_info.aspect_ratio == "1:1000"
+    let gcd_info = image_info(solid_png(640, 360, rgb(9, 9, 9))?.view_of())?
+    assert gcd_info.aspect_ratio == "16:9"
+    let png = solid_png(8, 8, rgb(1, 2, 3))?
+    assert stress_info_input_error(png[0..png.len() - 12])
+    assert stress_info_input_error(png[0..20])
+    let human = format_info_human(gcd_info)
+    assert human.contains("size: 640x360")
+    assert human.contains("aspect: 16:9")
+}
+
+test "stress exif orientation fuzz inputs" {
+    assert exif_orientation(stress_jpeg_exif(5).view_of()) == 5
+    assert exif_orientation(stress_jpeg_exif(8).view_of()) == 8
+    assert exif_orientation(stress_jpeg_exif(0).view_of()) == 1
+    assert exif_orientation(stress_jpeg_exif(9).view_of()) == 1
+    assert exif_orientation(stress_jpeg_exif(255).view_of()) == 1
+    // APP1 segment that claims more than the file holds.
+    let bogus = Vec.new<u8>()
+    for b in [0xFFu8, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF] { bogus.push_byte(b) }
+    for b in std.bytes.of_str("Exif") { bogus.push_byte(b) }
+    bogus.push_byte(0)
+    bogus.push_byte(0)
+    let filler: u64 = 0
+    while filler < 20 {
+        bogus.push_byte(0x41)
+        filler += 1
+    }
+    assert exif_orientation(bogus.view_of()) == 1
+    // PNG eXIf chunk with a bogus TIFF header.
+    let extras = stress_png_chunk("eXIf", std.bytes.of_str("NOTTIFFDATA").view_of())
+    let png = stress_manual_png(2, 2, 8, 2, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], extras)
+    assert exif_orientation(png.view_of()) == 1
+    // Random garbage behind each supported magic stays in 1..=8.
+    let state = 424242
+    let trial: u64 = 0
+    while trial < 60 {
+        let junk = Vec.new<u8>()
+        junk.push_byte(0xFF)
+        junk.push_byte(0xD8)
+        let n: u64 = 0
+        let count = trial % 40
+        while n < count {
+            junk.push_byte((stress_lcg_next(state + n * 7919) % 256).to_u8())
+            n += 1
+        }
+        let orient = exif_orientation(junk.view_of())
+        assert orient >= 1 && orient <= 8
+        trial += 1
+    }
+}
+
+test "stress argument edges" {
+    let cmd = parse_command(["fit", "a.png", "--size", "10X10", "-o", "b.png"])?
+    match move cmd {
+        Command.Fit { plan, .. } => {
+            let box = plan.size ?? Size { w: 0, h: 0 }
+            assert box.w == 10 && box.h == 10
+        },
+        _ => assert false,
+    }
+    let at_max = parse_command(["fit", "a.png", "-o", "b.png", "--size", "16384x16384"])?
+    match move at_max {
+        Command.Fit { plan, .. } => {
+            let box = plan.size ?? Size { w: 0, h: 0 }
+            assert box.w == 16384 && box.h == 16384
+        },
+        _ => assert false,
+    }
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "10x10x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size="])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", " 10x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "10x"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "10.5x10"])
+    assert expect_usage(["fit", "a", "-o", "b", "--quality", "0"])
+    assert expect_usage(["fit", "a", "-o", "b", "--quality", "abc"])
+    assert expect_usage(["fit", "a", "-o", "b", "--max-bytes", "0"])
+    assert expect_usage(["fit", "a", "-o", "b", "--max", "99999999999999999999"])
+    assert expect_usage(["fit", "a", "-o", "b", "--size", "16385x10"])
+    assert expect_usage(["fit", "a", "-o"])
+    assert expect_usage(["fit", "a", "-o", "b", "--bogus=1"])
+    assert expect_usage(["fit", "a", "-o", "b", "--pad", "white"])
+    assert expect_usage(["convert", "a", "-o", "b", "--pad", "white", "--size", "1x1"])
+    assert expect_usage(["info", "a", "b"])
+    assert expect_usage(["card", "a.json", "--json", "-o", "b.png"])
+    assert expect_usage(["batch", "dir"])
+    assert expect_usage(["fit", "a", "b", "-o", "c.png"])
+}
+
+test "stress card spec edges" {
+    let min_spec = parse_card_spec("{\"width\":64,\"height\":48}")?
+    assert card_svg(min_spec)?.starts_with("<svg ")
+    assert stress_card_input_error(parse_card_spec("{\"width\":63,\"height\":48}")?)
+    assert stress_card_input_error(parse_card_spec("{\"width\":64,\"height\":47}")?)
+    assert stress_card_input_error(parse_card_spec("{\"width\":0,\"height\":0}")?)
+    assert stress_card_input_error(parse_card_spec("{\"width\":4096,\"height\":4096}")?)
+    assert stress_card_input_error(parse_card_spec("{\"width\":18446744073709551615,\"height\":18446744073709551615}")?)
+    assert stress_card_input_error(parse_card_spec("{\"background\":\"xyz\"}")?)
+    assert stress_card_input_error(parse_card_spec("{\"accent\":\"#zzz\"}")?)
+    let float_failed = try { let _ = parse_card_spec("{\"width\":1200.5,\"height\":630}")?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert float_failed
+    let string_failed = try { let _ = parse_card_spec("{\"width\":\"1200\"}")?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert string_failed
+    let kpis_failed = try { let _ = parse_card_spec("{\"kpis\":[42]}")?; false } catch {
+        Error.Input { .. } => true,
+        Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+    }
+    assert kpis_failed
+    let unknown_ok = parse_card_spec("{\"title\":\"Hi\",\"bogus_field\":123}")?
+    assert card_svg(unknown_ok)?.contains("1200")
+    let upper_theme = parse_card_spec("{\"theme\":\"DARK\",\"title\":\"Hi\"}")?
+    assert card_svg(upper_theme)?.contains("#0b1220")
+    let empty_theme = parse_card_spec("{\"theme\":\"\",\"title\":\"Hi\"}")?
+    assert card_svg(empty_theme)?.starts_with("<svg ")
+    let clear_accent = parse_card_spec("{\"accent\":\"transparent\",\"title\":\"Hi\",\"hero\":\"1\"}")?
+    assert card_svg(clear_accent)?.starts_with("<svg ")
+    let bogus_tone = parse_card_spec("{\"delta\":\"-1%\",\"delta_tone\":\"bogus\",\"hero\":\"1\"}")?
+    assert card_svg(bogus_tone)?.starts_with("<svg ")
+}
+
+fn stress_repeat(text: str, times: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < times {
+        out.push(text)
+        i += 1
+    }
+    out
+}
+
+fn stress_rows_json(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        if i > 0 { out.push(",") }
+        out.push("{\"label\":\"Row")
+        out.push_u64(i)
+        out.push("\",\"value\":\"")
+        out.push_u64(i)
+        out.push("\"}")
+        i += 1
+    }
+    out
+}
+
+fn stress_kpis_json(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        if i > 0 { out.push(",") }
+        out.push("{\"label\":\"Kpi")
+        out.push_u64(i)
+        out.push("\",\"value\":\"")
+        out.push_u64(i)
+        out.push("\",\"delta\":\"+1%\"}")
+        i += 1
+    }
+    out
+}
+
+test "stress dense card layouts stay on canvas" {
+    let rows60 = stress_rows_json(60)
+    let spec = parse_card_spec("{\"width\":1200,\"height\":630,\"title\":\"T\",\"footer\":\"f\",\"rows\":[${rows60}]}")?
+    assert stress_rects_within(card_svg(spec)?, 1200.0, 630.0)
+    let kpis24 = stress_kpis_json(24)
+    let spec2 = parse_card_spec("{\"width\":1200,\"height\":630,\"title\":\"T\",\"footer\":\"f\",\"kpis\":[${kpis24}]}")?
+    assert stress_rects_within(card_svg(spec2)?, 1200.0, 630.0)
+    let kpis12 = stress_kpis_json(12)
+    let rows30 = stress_rows_json(30)
+    let dense_text = "{\"width\":1200,\"height\":630,\"brand\":\"Brand\",\"badge\":\"Badge\",\"title\":\"Title\",\"hero\":\"42\",\"delta\":\"-1%\",\"footer\":\"f\",\"kpis\":[${kpis12}],\"rows\":[${rows30}]}"
+    let dense = parse_card_spec(dense_text)?
+    assert stress_rects_within(card_svg(dense)?, 1200.0, 630.0)
+    let long_title = stress_repeat("word ", 200)
+    let spec3 = parse_card_spec("{\"width\":1200,\"height\":630,\"title\":\"${long_title}\",\"hero\":\"42\",\"footer\":\"f\"}")?
+    assert stress_rects_within(card_svg(spec3)?, 1200.0, 630.0)
+    let tiny = parse_card_spec("{\"width\":64,\"height\":48,\"brand\":\"B\",\"badge\":\"N\",\"title\":\"T\",\"hero\":\"1\",\"delta\":\"-1%\",\"footer\":\"F\",\"kpis\":[{\"label\":\"L\",\"value\":\"V\"}],\"rows\":[{\"label\":\"L\",\"value\":\"V\"}]}")?
+    assert stress_rects_within(card_svg(tiny)?, 64.0, 48.0)
+    let wide_short = parse_card_spec("{\"width\":4096,\"height\":48,\"title\":\"T\",\"footer\":\"f\",\"rows\":[{\"label\":\"L\",\"value\":\"V\"}]}")?
+    assert stress_rects_within(card_svg(wide_short)?, 4096.0, 48.0)
+    let long_badge = stress_repeat("B", 120)
+    let long_brand = stress_repeat("A", 120)
+    let spec4 = parse_card_spec("{\"width\":320,\"height\":180,\"brand\":\"${long_brand}\",\"badge\":\"${long_badge}\",\"title\":\"T\"}")?
+    assert stress_rects_within(card_svg(spec4)?, 320.0, 180.0)
+    let long_delta = stress_repeat("x", 300)
+    let spec5 = parse_card_spec("{\"width\":320,\"height\":180,\"hero\":\"1\",\"delta\":\"-99% ${long_delta}\",\"footer\":\"f\"}")?
+    assert stress_rects_within(card_svg(spec5)?, 320.0, 180.0)
+}
+
+test "stress card render edges" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        // Emoji and unknown glyphs fall back to placeholder boxes.
+        let emoji_png = render_card("{\"width\":320,\"height\":180,\"title\":\"Savings 🚀\",\"hero\":\"€ 100\",\"footer\":\"café £5\"}", "/work")?
+        let emoji_img = decode_ok(emoji_png)?
+        assert emoji_img.w == 320 && emoji_img.h == 180
+        assert pixel_at(emoji_img, 2, 2).a == 255
+        // A very long hero shrinks to fit instead of failing.
+        let long_hero = stress_repeat("9", 2000)
+        let hero_spec = parse_card_spec("{\"width\":640,\"height\":360,\"hero\":\"${long_hero}\"}")?
+        let hero_svg = card_svg(hero_spec)?
+        assert hero_svg.len() > 50000
+        // Missing logo is an IO error; corrupt logo is an input error.
+        std.sys.Fs.write("/work/bad.png", std.bytes.of_str("not a png"))?
+        let missing = try { let _ = render_card("{\"logo\":\"nope.png\",\"title\":\"Hi\"}", "/work")?; false } catch {
+            Error.Io { .. } => true,
+            Error.Usage { .. } | Error.Input { .. } | Error.Output { .. } => false,
+        }
+        assert missing
+        let corrupt = try { let _ = render_card("{\"logo\":\"bad.png\",\"title\":\"Hi\"}", "/work")?; false } catch {
+            Error.Input { .. } => true,
+            Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => false,
+        }
+        assert corrupt
+        // Extreme-aspect logo scales into the header slot.
+        std.sys.Fs.write("/work/wide.png", card_test_png(1000, 10, Rgba { r: 0, g: 200, b: 0, a: 255 })?)?
+        let wide_png = render_card("{\"width\":640,\"height\":360,\"brand\":\"Acme\",\"logo\":\"wide.png\",\"title\":\"Hi\"}", "/work")?
+        let wide_img = decode_ok(wide_png)?
+        assert wide_img.w == 640 && wide_img.h == 360
+        // Fully transparent logo composites nothing over the background.
+        std.sys.Fs.write("/work/clear.png", card_test_png(20, 20, Rgba { r: 255, g: 0, b: 0, a: 0 })?)?
+        let clear_png = render_card("{\"width\":640,\"height\":360,\"brand\":\"Acme\",\"logo\":\"clear.png\",\"title\":\"Hi\"}", "/work")?
+        let clear_img = decode_ok(clear_png)?
+        let header_pixel = pixel_at(clear_img, 60, 38)
+        assert header_pixel.r > 240 && header_pixel.g > 240 && header_pixel.b > 240
+        // Graymap (P5) logos decode through the same expansion path.
+        let pgm_logo = stress_pgm_bytes("P5\n4 2\n255\n", [200u8, 200, 200, 200, 200, 200, 200, 200])
+        std.sys.Fs.write("/work/logo.pgm", pgm_logo)?
+        let pgm_png = render_card("{\"width\":640,\"height\":360,\"brand\":\"Acme\",\"logo\":\"logo.pgm\",\"title\":\"Hi\"}", "/work")?
+        assert decode_ok(pgm_png)?.w == 640
+    }
+}
+
+test "stress batch edges" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/in/sub")?
+        std.sys.Fs.make_dir_all("/in/deep/deeper")?
+        std.sys.Fs.write("/in/UPPER.PNG", batch_test_png(80, 40, Rgba { r: 200, g: 0, b: 0, a: 255 })?)?
+        std.sys.Fs.write("/in/photo.JPG", batch_test_png(80, 40, Rgba { r: 0, g: 200, b: 0, a: 255 })?)?
+        std.sys.Fs.write("/in/sub/scan.pgm", stress_pgm_bytes("P5\n4 2\n255\n", [10u8, 20, 30, 40, 50, 60, 70, 80]))?
+        std.sys.Fs.write("/in/deep/deeper/d.png", batch_test_png(10, 10, Rgba.white())?)?
+        std.sys.Fs.write("/in/broken.png", std.bytes.of_str("not an image"))?
+        std.sys.Fs.write("/in/.hidden.png", batch_test_png(10, 10, Rgba.white())?)?
+        let report = run_batch("/in", "/out", batch_plan(100, .None))?
+        assert report.summary.processed == 4
+        assert report.summary.failed == 1
+        assert std.sys.Fs.exists("/out/UPPER.png")?
+        assert std.sys.Fs.exists("/out/photo.jpg")?
+        assert std.sys.Fs.exists("/out/sub/scan.png")?
+        assert std.sys.Fs.exists("/out/deep/deeper/d.png")?
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty = run_batch("/empty", "/emptyout", batch_plan(100, .None))?
+        assert empty.summary.processed == 0 && empty.summary.failed == 0
+        assert empty.failures.len() == 0
+    }
+}

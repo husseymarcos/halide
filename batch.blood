@@ -31,7 +31,7 @@ fn is_image_path(path: str) -> bool {
     let ext = try { std.path.extension(path)? } catch { std.NotFound {} => return false }
     let lower = ascii_lower(ext)
     match lower {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "ppm" => true,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "ppm" | "pgm" => true,
         _ => false,
     }
 }
