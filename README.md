@@ -24,7 +24,7 @@ Two tightly focused modes in one tool:
 
 1. **Image pipeline (`fit`, `convert`, `batch`, `info`):**
    - Resize, smart center-crop, or square-pad product photos (`--pad white|transparent|#hex`).
-   - Convert between PNG, JPEG, and WebP (plus GIF/BMP/QOI/PPM input) with quality and byte limits.
+   - Convert between PNG, JPEG, and WebP (plus GIF/BMP/QOI/PPM/PGM input) with quality and byte limits.
    - Honor EXIF orientation before stripping all metadata, and extract dimensions, aspect ratio,
      and dominant color.
    - Parallel batch processing across CPU cores, preserving subdirectories.
@@ -66,6 +66,32 @@ Common image options:
 {"width":1200,"height":800,"format":"jpeg","bytes":184231,"aspect":1.5,"aspect_ratio":"3:2","dominant_color":"#aabbcc","has_alpha":false,"orientation":1}
 ```
 
+## Formats and limits
+
+| | |
+|---|---|
+| Input | PNG (all color types, 1–16 bits per channel, interlaced), JPEG, WebP, GIF (first frame), BMP, QOI, PPM (`P3`/`P6`), PGM (`P2`/`P5`, expanded to grayscale RGB) |
+| Output | PNG, JPEG (quality 1–100), lossless WebP |
+| Pixel budget | Decoding and resizing refuse images over 32,000,000 pixels; `--size`/`--max` dimensions are 1–16384 |
+| Cards | 64x48 minimum, at most 4096x4096 and 16,000,000 pixels |
+
+Behavior worth knowing:
+
+- **16-bit (HDR) PNG/PPM inputs are accepted and reduced to 8-bit output**
+  (PNG keeps the high byte per channel; PPM rescales by maxval). There is no
+  tone mapping, so very bright/dark detail beyond 8 bits is quantized.
+- **Color profiles are not color-managed.** Embedded ICC profiles and
+  `gAMA`/`cHRM`/`sRGB` chunks are ignored on decode and stripped on encode;
+  color values pass through unchanged. Every output is re-encoded, so EXIF,
+  XMP, and IPTC metadata never survives (EXIF orientation is applied to the
+  pixels first unless `--no-orient`).
+- **Alpha** is preserved in PNG/WebP output. JPEG flattens onto `--background`
+  (default white). `--pad transparent` keeps a transparent border.
+- **Corrupt or truncated inputs fail cleanly**: exit code 1 with a
+  `halide: ...` message on stderr and no output file written by
+  `fit`/`convert`/`card`. Usage errors exit 2. `batch` keeps going and exits
+  1 if any file failed; hidden files and symlinks are skipped.
+
 ## Card spec
 
 ```json
@@ -102,6 +128,14 @@ automatically render green for a leading `+` and red for a leading `-`; set `del
 edge. `rows[].highlight` accents the value and card border; `rows[].tone` accepts
 `positive`, `negative`, or `accent`.
 
+Layout notes: titles wrap to at most two lines (longer titles shrink, then
+truncate). Long text in the brand, badge, hero, KPI, row, and footer fields
+shrinks to fit its slot. Dense specs that cannot fit the card at minimum
+sizes omit the KPI boxes/rows past the content area instead of overflowing
+onto the footer. Characters outside the built-in font render as placeholder
+boxes. Runnable specs live in [`examples/`](examples/savings.json)
+(`savings.json`, `dark-kpi.json`, `dense-report.json`).
+
 ## Build and test
 
 ```sh
@@ -109,6 +143,25 @@ blood check
 blood test
 blood build halide.main -o halide
 ```
+
+## Benchmarks
+
+```sh
+blood bench                              # in-process pipeline/card timings
+RUNS=5 sh scripts/bench.sh               # release build + CLI timings on a generated corpus
+```
+
+`scripts/bench.sh` generates its corpus deterministically (gradient PNGs and a
+card spec) in a temp directory and reports median wall times per CLI scenario.
+Example `blood bench` medians on the development machine (indicative only):
+
+| Benchmark | Median |
+|---|---|
+| `bench_info_gradient` (1600x1200 decode + dominant) | ~7 ms |
+| `bench_convert_jpeg` / `bench_convert_webp` (1600x1200) | ~18 ms / ~11 ms |
+| `bench_fit_contain_downscale` (2400x1800 -> 800) | ~35 ms |
+| `bench_card_render` (1200x630) | ~22 ms |
+| `bench_gray_expand` (1600x1200 PGM) | ~6 ms |
 
 ## Status
 
@@ -121,6 +174,9 @@ Current notes:
   EXIF orientation is applied to pixels first unless `--no-orient` is passed.
 - Card text uses a self-contained monoline geometric font (no system fonts or font files needed),
   covering ASCII, common Spanish/European accents, `€`, `£`, `¿`, `¡`, dashes, and bullets.
+- [`stress_tests.blood`](stress_tests.blood) covers corrupt/truncated files, extreme
+  dimensions, alpha, bit depths, color profiles, graymaps, EXIF fuzzing, and dense card
+  layouts; all fixtures are generated programmatically.
 
 ## License
 

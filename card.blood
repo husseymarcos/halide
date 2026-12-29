@@ -193,8 +193,11 @@ fn row_value_color(row: RowSpec, th: CardTheme, accent: Rgba) -> Rgba {
 fn compute_layout(spec: CardSpec, logo_w: f64, logo_h: f64) -> CardLayout {
     let w = spec.width.to_f64()
     let h = spec.height.to_f64()
-    let pad_x = std.f64.max(40.0, w * 0.075)
-    let pad_y = std.f64.max(28.0, h * 0.082)
+    // Padding floors keep small cards readable, but never let padding
+    // consume the canvas: at the 64x48 minimum a 40px inset would leave
+    // a negative content box.
+    let pad_x = std.f64.min(std.f64.max(40.0, w * 0.075), w * 0.3)
+    let pad_y = std.f64.min(std.f64.max(28.0, h * 0.082), h * 0.3)
     let content_w = w - 2.0 * pad_x
     let brand_size = clamp_f64(w * 0.022, 16.0, 26.0)
     let badge_size_base = clamp_f64(w * 0.019, 13.0, 21.0)
@@ -205,6 +208,12 @@ fn compute_layout(spec: CardSpec, logo_w: f64, logo_h: f64) -> CardLayout {
     let badge_pad = badge_size * 0.95
     let badge_w = if has_badge { text_width(spec.badge, badge_size) + 2.0 * badge_pad } else { 0.0 }
     let badge_h = if has_badge { badge_size * 1.85 } else { 0.0 }
+    if badge_w > content_w { badge_w = std.f64.max(0.0, content_w) }
+    if has_brand {
+        let after_logo = if logo_w > 0.0 { logo_w + std.f64.max(10.0, brand_size * 0.55) } else { 0.0 }
+        let badge_gap = if badge_w > 0.0 { 12.0 } else { 0.0 }
+        brand_size = fit_text_size(spec.brand, brand_size, 11.0, content_w - after_logo - badge_w - badge_gap)
+    }
     let brand_h = if has_brand { brand_size * 1.05 } else { 0.0 }
     let header_h = std.f64.max(std.f64.max(logo_h, brand_h), badge_h)
     let has_header = header_h > 0.0
@@ -388,13 +397,17 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
         let title_start = if dense { clamp_f64(w * 0.023, 16.0, 28.0) } else { clamp_f64(w * 0.027, 18.0, 34.0) }
         let (lines, tsize) = title_lines(spec.title, title_start, 16.0, layout.content_w)
         let title_color = if has_hero { th.muted } else { th.fg }
+        // Titles shrink toward two lines; at the minimum size a long title
+        // can still wrap past two, and extra lines would collide with the
+        // hero and sections below, so only the first two are drawn.
+        let shown: u64 = if lines.len() > 2 { 2 } else { lines.len() }
         let li: u64 = 0
-        while li < lines.len() {
+        while li < shown {
             let baseline = y + tsize + li.to_f64() * tsize * 1.24
             emit_text(mut svg, lines[li], layout.pad_x, baseline, tsize, title_color, WEIGHT_MEDIUM)
             li += 1
         }
-        y += lines.len().to_f64() * tsize * 1.24
+        y += shown.to_f64() * tsize * 1.24
         y += tsize * 0.55
     }
     if has_hero {
@@ -424,12 +437,17 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
         let pill_w = 2.0 * pad_fit + icon_space + text_w
         let pill_h = dsize * 1.9
         let pill_x = layout.pad_x
-        emit_rect(mut svg, pill_x, y, pill_w, pill_h, pill_h / 2.0, tint(th.background, tone.color, 30), .None, 0.0)
-        if tone.direction != 0 {
-            emit_arrow(mut svg, pill_x + pad_fit + icon_size / 2.0, y + pill_h / 2.0, icon_size, tone.direction, tone.color)
+        let pill_w = if pill_w > layout.content_w { std.f64.max(0.0, layout.content_w) } else { pill_w }
+        // On short cards the stacked title+hero can leave no room; skip the
+        // pill instead of drawing it over the footer.
+        if y + pill_h <= layout.content_bottom {
+            emit_rect(mut svg, pill_x, y, pill_w, pill_h, pill_h / 2.0, tint(th.background, tone.color, 30), .None, 0.0)
+            if tone.direction != 0 {
+                emit_arrow(mut svg, pill_x + pad_fit + icon_size / 2.0, y + pill_h / 2.0, icon_size, tone.direction, tone.color)
+            }
+            emit_text(mut svg, spec.delta, pill_x + pad_fit + icon_space, y + pill_h / 2.0 + dsize * 0.35, dsize, tone.color, WEIGHT_SEMIBOLD)
+            y += pill_h
         }
-        emit_text(mut svg, spec.delta, pill_x + pad_fit + icon_space, y + pill_h / 2.0 + dsize * 0.35, dsize, tone.color, WEIGHT_SEMIBOLD)
-        y += pill_h
     }
 
     let kpi_n = spec.kpis.len()
@@ -494,6 +512,10 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
                 let col = i % cols
                 let bx = layout.pad_x + col.to_f64() * (box_w + kpi_gap)
                 let by = y + row.to_f64() * (kpi_h + kpi_gap_y)
+                // Dense specs can exceed the card even at minimum box
+                // sizes; boxes past the content bottom are omitted rather
+                // than drawn over the footer.
+                if by + kpi_h > layout.content_bottom { break }
                 emit_rect(mut svg, bx, by, box_w, kpi_h, 16.0, th.card, .Some(th.border), 1.4)
                 let inner_w = box_w - 2.0 * kpi_pad
                 let label_size = clamp_f64(kpi_h * 0.17, 11.0, 19.0)
@@ -562,6 +584,7 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
             while ri < row_n {
                 let row = spec.rows[ri]
                 let top = y + ri.to_f64() * (row_h + rows_gap)
+                if top + row_h > layout.content_bottom { break }
                 let highlighted = row.highlight
                 let fill = if highlighted { tint(th.card, th.accent, 26) } else { th.card }
                 let border = if highlighted { th.accent } else { th.border }
@@ -605,18 +628,26 @@ fn build_card_svg(spec: CardSpec, logo_w: f64, logo_h: f64) -> str fails { Error
     }
 
     if layout.has_footer {
-        let sep_y = layout.footer_baseline - layout.footer_size * 1.75
+        let sep_y = std.f64.max(0.0, layout.footer_baseline - layout.footer_size * 1.75)
         emit_rect(mut svg, layout.pad_x, sep_y, layout.content_w, 1.5, 0.75, th.border, .None, 0.0)
         let bar_w = layout.footer_size * 1.25
         let bar_h = std.f64.max(3.0, layout.footer_size * 0.17)
         let bar_cy = layout.footer_baseline - layout.footer_size * 0.36
         emit_rect(mut svg, layout.pad_x, bar_cy - bar_h / 2.0, bar_w, bar_h, bar_h / 2.0, th.accent, .None, 0.0)
         let fx = layout.pad_x + bar_w + layout.footer_size * 0.65
-        emit_text(mut svg, spec.footer, fx, layout.footer_baseline, layout.footer_size, th.muted, WEIGHT_MEDIUM)
+        let fsize = fit_text_size(spec.footer, layout.footer_size, 9.0, layout.w - layout.pad_x - fx)
+        emit_text(mut svg, spec.footer, fx, layout.footer_baseline, fsize, th.muted, WEIGHT_MEDIUM)
     }
 
     svg.push("</svg>")
     svg
+}
+
+fn decode_logo_pixels(bytes: [u8]) -> image.Image fails { Error } {
+    let caps = image_budget()
+    let decoded = try { image.decode(bytes, caps)? } catch { e => fail image_error(e, "decoding logo") }
+    let orient = exif_orientation(bytes)
+    apply_orientation(decoded, orient)
 }
 
 fn load_logo(spec: CardSpec, base_dir: str) -> Option<image.Image> needs { std.sys.Fs } fails { Error } {
@@ -624,10 +655,11 @@ fn load_logo(spec: CardSpec, base_dir: str) -> Option<image.Image> needs { std.s
     if path.len() == 0 { return .None }
     let full = if path.byte(0) == 47 { path.clone() } else { std.path.join(base_dir, path) }
     let bytes = try { std.sys.Fs.read(full)? } catch { e => fail io_error(e, "reading logo") }
-    let caps = image_budget()
-    let decoded = try { image.decode(bytes, caps)? } catch { e => fail image_error(e, "decoding logo") }
-    let orient = exif_orientation(bytes)
-    let oriented = apply_orientation(decoded, orient)
+    let expanded = expand_gray_ppm(bytes.view_of())?
+    let oriented = match expanded {
+        .Some(data) => decode_logo_pixels(data.view_of())?,
+        .None => decode_logo_pixels(bytes.view_of())?,
+    }
     let max_h = clamp_f64(spec.height.to_f64() * 0.075, 24.0, 72.0)
     let max_w = spec.width.to_f64() * 0.28
     let scale_h = max_h / oriented.h.to_f64()

@@ -1,0 +1,178 @@
+namespace halide
+
+/// Reproducible micro-benchmarks (`blood bench`). Each `bench_*` builds its
+/// input once in untimed setup, then times the pure pipeline/card work with
+/// `std.perf.Bencher.step`. Inputs are generated in code (gradient rasters),
+/// so results do not depend on fixture files. For end-to-end CLI timings
+/// (process startup, file IO, batch) run `scripts/bench.sh`.
+fn bench_gradient_png(w: u32, h: u32) -> Vec<u8> {
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            pixels[at] = (x * 255 / w).to_u8()
+            pixels[at + 1] = (y * 255 / h).to_u8()
+            pixels[at + 2] = (((x / 8) + (y / 8)) % 2 * 255).to_u8()
+            pixels[at + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    try { image.png_encode(img)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return Vec.new<u8>()
+    }
+}
+
+fn bench_len(bytes: [u8]) -> u64 { bytes.len() }
+
+fn bench_info_len(bytes: [u8]) -> u64 {
+    let info = try { image_info(bytes)? } catch {
+        Error.Input { .. } | Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => return 0
+    }
+    info.bytes
+}
+
+fn bench_process_len(bytes: [u8], plan: FitPlan) -> u64 {
+    let out = try { process_image(bytes, plan)? } catch {
+        Error.Input { .. } | Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => return 0
+    }
+    out.bytes.len()
+}
+
+fn bench_card_doc() -> str {
+    let kpis: Vec<KpiSpec> = []
+    kpis.push(KpiSpec { label: "Current provider", value: "$ 178.000", delta: "", delta_tone: "auto" })
+    kpis.push(KpiSpec { label: "Halide plan", value: "$ 53.000", delta: "-70.2%", delta_tone: "positive" })
+    let rows: Vec<RowSpec> = []
+    rows.push(RowSpec { label: "Compute", value: "$ 92.000", note: "", highlight: false, tone: "auto" })
+    rows.push(RowSpec { label: "Storage", value: "$ 14.000", note: "estimated", highlight: false, tone: "auto" })
+    rows.push(RowSpec { label: "Total", value: "$ 125.000", note: "", highlight: true, tone: "auto" })
+    let spec = CardSpec {
+        width: 1200,
+        height: 630,
+        theme: "light",
+        accent: "#16a34a",
+        background: .None,
+        brand: "desglose.online",
+        logo: .None,
+        badge: "Ahorro estimado",
+        title: "Estimated monthly savings",
+        hero: "$ 125.000",
+        delta: "-29.8% vs current provider",
+        delta_tone: "positive",
+        footer: "desglose.online",
+        kpis: move kpis,
+        rows: move rows,
+    }
+    try { card_svg(spec)? } catch {
+        Error.Input { .. } | Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\"></svg>"
+    }
+}
+
+fn bench_card_png_len(doc: str) -> u64 {
+    let surf = try { svg.render(std.bytes.of_str(doc).view_of(), 1200, 630)? } catch {
+        svg.Error.CanvasTooLarge | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return 0
+    }
+    let img = image.Image { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels }
+    let png = try { image.png_encode(img)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return 0
+    }
+    png.len()
+}
+
+pub fn bench_info_gradient(mut b: std.perf.Bencher) -> u64 {
+    let png = bench_gradient_png(1600, 1200)
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_info_len(png.view_of())
+    }
+    acc
+}
+
+pub fn bench_fit_contain_downscale(mut b: std.perf.Bencher) -> u64 {
+    let png = bench_gradient_png(2400, 1800)
+    let plan = FitPlan {
+        size: .Some(Size { w: 800, h: 800 }),
+        max_edge: .None,
+        mode: .Contain,
+        background: Rgba.white(),
+        format: .Some(.Png),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_process_len(png.view_of(), plan)
+    }
+    acc
+}
+
+pub fn bench_convert_jpeg(mut b: std.perf.Bencher) -> u64 {
+    let png = bench_gradient_png(1600, 1200)
+    let plan = FitPlan {
+        size: .None,
+        max_edge: .None,
+        mode: .None,
+        background: Rgba.white(),
+        format: .Some(.Jpeg),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_process_len(png.view_of(), plan)
+    }
+    acc
+}
+
+pub fn bench_convert_webp(mut b: std.perf.Bencher) -> u64 {
+    let png = bench_gradient_png(1600, 1200)
+    let plan = FitPlan {
+        size: .None,
+        max_edge: .None,
+        mode: .None,
+        background: Rgba.white(),
+        format: .Some(.Webp),
+        quality: 82,
+        max_bytes: .None,
+        auto_orient: true,
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_process_len(png.view_of(), plan)
+    }
+    acc
+}
+
+pub fn bench_card_render(mut b: std.perf.Bencher) -> u64 {
+    let doc = bench_card_doc()
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_card_png_len(doc)
+    }
+    acc
+}
+
+pub fn bench_gray_expand(mut b: std.perf.Bencher) -> u64 {
+    let header = std.bytes.of_str("P5\n1600 1200\n255\n")
+    let raw = Vec.filled(1600u64 * 1200, 128u8)
+    let pgm = Vec.new<u8>()
+    for byte in header.view_of() { pgm.push_byte(byte) }
+    for byte in raw.view_of() { pgm.push_byte(byte) }
+    let acc: u64 = 0
+    while b.step() {
+        let expanded = try { expand_gray_ppm(pgm.view_of())? } catch {
+            Error.Input { .. } | Error.Usage { .. } | Error.Io { .. } | Error.Output { .. } => return 0
+        }
+        match expanded {
+            .Some(data) => { acc += bench_len(data.view_of()) },
+            .None => { acc += 1 },
+        }
+    }
+    acc
+}

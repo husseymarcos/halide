@@ -1,0 +1,22 @@
+{
+  "width": 1200,
+  "height": 630,
+  "theme": "light",
+  "accent": "#16a34a",
+  "brand": "desglose.online",
+  "badge": "Ahorro estimado",
+  "title": "Estimated monthly savings",
+  "hero": "$ 125.000",
+  "delta": "-29.8% vs current provider",
+  "delta_tone": "positive",
+  "footer": "desglose.online",
+  "kpis": [
+    { "label": "Current provider", "value": "$ 178.000" },
+    { "label": "Halide plan", "value": "$ 53.000", "delta": "-70.2%", "delta_tone": "positive" }
+  ],
+  "rows": [
+    { "label": "Compute", "value": "$ 92.000" },
+    { "label": "Storage", "value": "$ 14.000", "note": "estimated" },
+    { "label": "Total", "value": "$ 125.000", "highlight": true }
+  ]
+}

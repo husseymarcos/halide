@@ -83,7 +83,139 @@ pub fn image_budget() -> image.Caps {
     image.Caps.default()
 }
 
+/// The image decoder accepts binary/ascii PPM (P6/P3) but not the Netpbm
+/// graymap variants (P5/P2). Expand a graymap to its color equivalent here
+/// so grayscale supplier files decode like any other PPM: each gray sample
+/// becomes three identical color samples at the same maxval. Returns `.None`
+/// for non-graymap input (the common case costs one magic check, no copy);
+/// malformed graymaps fail with `Error.Input` before any large allocation.
+pub fn expand_gray_ppm(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
+    if bytes.len() < 2 || bytes[0] != 80 || (bytes[1] != 53 && bytes[1] != 50) {
+        return .None
+    }
+    let binary = bytes[1] == 53
+    if bytes.len() < 3 || !(pgm_space(bytes[2]) || bytes[2] == 35) {
+        fail graymap_error("missing header separator")
+    }
+    let cursor: u64 = 2
+    let comments: u64 = image.DEFAULT_MAX_CHUNKS
+    let w = pgm_number(bytes, mut cursor, mut comments)?
+    let h = pgm_number(bytes, mut cursor, mut comments)?
+    let maxval = pgm_number(bytes, mut cursor, mut comments)?
+    if w == 0 || h == 0 { fail graymap_error("dimensions must be positive") }
+    if maxval == 0 || maxval > 65535 { fail graymap_error("maxval must be between 1 and 65535") }
+    if w * h > image.DEFAULT_MAX_PIXELS {
+        fail image_error(image.Error.PixelLimit { w: w.to_u32(), h: h.to_u32() }, "inspecting image")
+    }
+    // Mirror the decoder header rules: a comment may be attached directly to
+    // maxval, then exactly one whitespace delimiter precedes the raster.
+    if cursor < bytes.len() && bytes[cursor] == 35 {
+        pgm_skip_comment(bytes, mut cursor, mut comments)?
+    }
+    if cursor >= bytes.len() || !pgm_space(bytes[cursor]) {
+        fail graymap_error("missing raster delimiter")
+    }
+    cursor += 1
+    let count = w * h
+    let out = Vec.new<u8>()
+    let header = if binary { "P6\n${w} ${h}\n${maxval}\n" } else { "P3\n${w} ${h}\n${maxval}\n" }
+    for b in std.bytes.of_str(header) { out.push_byte(b) }
+    if binary {
+        let size: u64 = if maxval > 255 { 2 } else { 1 }
+        if count * size > bytes.len() - cursor {
+            fail graymap_error("truncated raster")
+        }
+        let i: u64 = 0
+        while i < count {
+            if size == 1 {
+                let v = bytes[cursor + i]
+                if v.to_u64() > maxval { fail graymap_error("sample exceeds maxval") }
+                out.push_byte(v)
+                out.push_byte(v)
+                out.push_byte(v)
+            } else {
+                let at = cursor + i * 2
+                let v = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+                if v > maxval { fail graymap_error("sample exceeds maxval") }
+                out.push_byte(bytes[at])
+                out.push_byte(bytes[at + 1])
+                out.push_byte(bytes[at])
+                out.push_byte(bytes[at + 1])
+                out.push_byte(bytes[at])
+                out.push_byte(bytes[at + 1])
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < count {
+            let v = pgm_number(bytes, mut cursor, mut comments)?
+            if v > maxval { fail graymap_error("sample exceeds maxval") }
+            push_u64_bytes(mut out, v)
+            out.push_byte(32)
+            push_u64_bytes(mut out, v)
+            out.push_byte(32)
+            push_u64_bytes(mut out, v)
+            out.push_byte(10)
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+fn push_u64_bytes(mut out: Vec<u8>, v: u64) {
+    let text = "${v}"
+    for b in std.bytes.of_str(text) { out.push_byte(b) }
+}
+
+fn graymap_error(detail: str) -> Error {
+    let message = "malformed graymap: "
+    message.push(detail)
+    Error.Input { message }
+}
+
+fn pgm_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn pgm_skip_comment(bytes: [u8], mut cursor: u64, mut comments: u64) -> () fails { Error } {
+    if comments == 0 { fail graymap_error("too many header comments") }
+    comments -= 1
+    while cursor < bytes.len() && bytes[cursor] != 10 && bytes[cursor] != 13 {
+        cursor += 1
+    }
+    ()
+}
+
+fn pgm_number(bytes: [u8], mut cursor: u64, mut comments: u64) -> u64 fails { Error } {
+    while cursor < bytes.len() {
+        let c = bytes[cursor]
+        if c == 35 {
+            pgm_skip_comment(bytes, mut cursor, mut comments)?
+        } else if pgm_space(c) {
+            cursor += 1
+        } else { break }
+    }
+    let start = cursor
+    let n: u64 = 0
+    while cursor < bytes.len() {
+        let c = bytes[cursor]
+        if pgm_space(c) || c == 35 { break }
+        if c < 48 || c > 57 || cursor - start >= 10 { fail graymap_error("bad header number") }
+        n = n * 10 + (c - 48).to_u64()
+        cursor += 1
+    }
+    if cursor == start || n > 0xffffffff { fail graymap_error("bad header number") }
+    n
+}
+
 pub fn process_image(bytes: [u8], plan: FitPlan) -> Processed fails { Error } {
+    let expanded = expand_gray_ppm(bytes)?
+    match expanded {
+        .Some(data) => process_image_inner(data.view_of(), plan)?,
+        .None => process_image_inner(bytes, plan)?,
+    }
+}
+
+priv fn process_image_inner(bytes: [u8], plan: FitPlan) -> Processed fails { Error } {
     let caps = image_budget()
     let header = try { image.inspect(bytes, caps)? } catch { e => fail image_error(e, "inspecting image") }
     let format = match plan.format {
@@ -367,6 +499,14 @@ fn aspect_ratio_text(w: u32, h: u32) -> str {
 }
 
 pub fn image_info(bytes: [u8]) -> ImageInfo fails { Error } {
+    let expanded = expand_gray_ppm(bytes)?
+    match expanded {
+        .Some(data) => image_info_inner(data.view_of(), bytes.len())?,
+        .None => image_info_inner(bytes, bytes.len())?,
+    }
+}
+
+priv fn image_info_inner(bytes: [u8], original_len: u64) -> ImageInfo fails { Error } {
     let caps = image_budget()
     let header = try { image.inspect(bytes, caps)? } catch { e => fail image_error(e, "inspecting image") }
     let orientation = exif_orientation(bytes)
@@ -380,7 +520,7 @@ pub fn image_info(bytes: [u8]) -> ImageInfo fails { Error } {
         width: w,
         height: h,
         format: image_format_name(header.format),
-        bytes: bytes.len(),
+        bytes: original_len,
         aspect: ratio,
         aspect_ratio: aspect_ratio_text(w, h),
         dominant_color: dominant.hex(),
